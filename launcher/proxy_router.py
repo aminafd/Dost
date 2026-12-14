@@ -126,12 +126,49 @@ def _recv_until(sock: socket.socket, marker: bytes, limit: int = 65536) -> bytes
     return data
 
 
+def _graceful_close(sock: socket.socket, drain_timeout: float = 0.5,
+                    max_drain: int = 65536) -> None:
+    """Close without RST-ing away bytes we already sent.
+
+    Windows (unlike Linux in practice) sends RST when a socket is
+    closed with unread received data, and the peer then discards
+    response bytes already in its receive buffer (WinError 10053/
+    10054 instead of the 502/503 we just sent). So: half-close our
+    write side (peer sees our bytes, then FIN), briefly drain
+    whatever the peer already sent, then close."""
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    try:
+        sock.settimeout(drain_timeout)
+        drained = 0
+        while drained < max_drain:
+            chunk = sock.recv(min(4096, max_drain - drained))
+            if not chunk:
+                break
+            drained += len(chunk)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 def _relay(a: socket.socket, b: socket.socket,
-           initial_a: bytes = b"", initial_b: bytes = b"") -> None:
-    if initial_a:
-        b.sendall(initial_a)
-    if initial_b:
-        a.sendall(initial_b)
+           initial_a: bytes = b"", initial_b: bytes = b"",
+           grace: float = 120.0) -> None:
+    try:
+        if initial_a:
+            b.sendall(initial_a)
+        if initial_b:
+            a.sendall(initial_b)
+    except OSError:
+        _graceful_close(a)
+        _graceful_close(b)
+        return
+
     def pump(src, dst):
         try:
             while True:
@@ -142,22 +179,37 @@ def _relay(a: socket.socket, b: socket.socket,
         except OSError:
             pass
         finally:
-            for s in (src, dst):
-                try:
-                    s.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            # Half-close only: dst's peer gets FIN after the bytes we
+            # forwarded and can finish reading/sending. SHUT_RDWR on
+            # both sockets (the old behaviour) RSTs on Windows when
+            # either side has unread data, discarding in-flight bytes.
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
     threads = [threading.Thread(target=pump, args=(a, b), daemon=True),
                threading.Thread(target=pump, args=(b, a), daemon=True)]
     for t in threads:
         t.start()
-    for t in threads:
-        t.join()
+    # Wait for both pumps. If one side ended but the peer ignores the
+    # FIN and never closes its side, force-close after a grace period
+    # so the handler thread/socket do not leak forever.
+    import time as _time
+    deadline = None
+    while any(t.is_alive() for t in threads):
+        for t in threads:
+            t.join(timeout=0.5)
+        if deadline is None and not all(t.is_alive() for t in threads):
+            deadline = _time.monotonic() + grace
+        elif deadline is not None and _time.monotonic() > deadline:
+            for s in (a, b):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            break
     for s in (a, b):
-        try:
-            s.close()
-        except OSError:
-            pass
+        _graceful_close(s, drain_timeout=0.2)
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -316,6 +368,9 @@ class _Buffered:
         except OSError:
             pass
 
+    def graceful_close(self) -> None:
+        _graceful_close(self.sock)
+
 
 def _parse_head(head: bytes) -> tuple[str, list[tuple[str, str]]]:
     lines = head.decode("iso-8859-1").split("\r\n")
@@ -459,12 +514,25 @@ class ProxyForwarder:
         client = _Buffered(client_sock)
         remote: _Buffered | None = None  # reused upstream (HTTP proxy only)
         if self.kill_switch and self.blocked:
+            # Read the request head BEFORE answering: closing with the
+            # client's request still unread makes Windows RST the
+            # connection and discard the 503 in the client's buffer.
+            try:
+                client_sock.settimeout(2.0)
+                client.read_until(b"\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                try:
+                    client_sock.settimeout(None)
+                except OSError:
+                    pass
             try:
                 client.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
             except OSError:
                 pass
-            client.close()
+            client.graceful_close()
             return
         try:
             while True:
@@ -492,7 +560,11 @@ class ProxyForwarder:
             except OSError:
                 pass
         finally:
-            client.close()
+            # Graceful: a plain close with unread client bytes (e.g.
+            # request body after a 502, pipelined request after a
+            # Connection: close response) RSTs on Windows and can
+            # discard the response we just sent.
+            client.graceful_close()
             if remote is not None:
                 remote.close()
 

@@ -49,6 +49,39 @@ def _server(handler, accepts=1):
     return port
 
 
+def _graceful_close(conn):
+    """Half-close + drain before close. A plain close() with unread
+    data (or while another thread recvs) makes Windows RST the
+    connection, discarding bytes already sent to the peer
+    (WinError 10053/10054) -- the flake this guards against."""
+    try:
+        conn.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    try:
+        conn.settimeout(2)
+        while conn.recv(4096):
+            pass
+    except OSError:
+        pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _recv_until(sock, marker, limit=65536):
+    """TCP may segment arbitrarily (notably on Windows): loop until
+    marker seen, EOF, or limit instead of trusting one recv()."""
+    data = b""
+    while marker not in data and len(data) < limit:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
 def _read_head(conn):
     data = b""
     while b"\r\n\r\n" not in data:
@@ -85,7 +118,7 @@ def _socks5_server(seen, key):
         # are handled by... no: chain tests use real second server via
         # relay below). Here just send marker.
         conn.sendall(b"via-" + key.encode())
-        conn.close()
+        _graceful_close(conn)
     return _server(handler)
 
 
@@ -247,7 +280,7 @@ class KeepAliveEdgeTests(unittest.TestCase):
         try:
             with socket.create_connection(("127.0.0.1", fwd.port), timeout=5) as c:
                 c.sendall(b"GET http://e.com/ HTTP/1.1\r\nHost: e.com\r\n\r\n")
-                resp = c.recv(4096)
+                resp = _recv_until(c, b"ok")
                 self.assertIn(b"Connection: close", resp)
         finally:
             fwd.stop()
@@ -301,7 +334,7 @@ class KeepAliveEdgeTests(unittest.TestCase):
                          b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
             data = conn.recv(1024)
             conn.sendall(b"echo:" + data)
-            conn.close()
+            _graceful_close(conn)
         port = _server(handler)
         fwd = ProxyForwarder(Upstream("http", "127.0.0.1", port, "u", "p"))
         fwd.start()
@@ -315,7 +348,7 @@ class KeepAliveEdgeTests(unittest.TestCase):
                 self.assertIn(b"101", resp)
                 self.assertIn(b"Upgrade: websocket", resp)
                 c.sendall(b"ping")
-                self.assertIn(b"echo:ping", c.recv(4096))
+                self.assertIn(b"echo:ping", _recv_until(c, b"echo:ping"))
         finally:
             fwd.stop()
         self.assertIn("Upgrade: websocket", seen["head"])
@@ -358,16 +391,24 @@ class ChainTests(unittest.TestCase):
                         b.sendall(data)
                 except OSError:
                     pass
+                finally:
+                    # Half-close so the peer sees FIN after our bytes
+                    # instead of an RST discarding them (Windows).
+                    try:
+                        b.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
             _t.Thread(target=pump, args=(conn, upstream), daemon=True).start()
             pump(upstream, conn)
-            conn.close()
+            _graceful_close(conn)
+            _graceful_close(upstream)
         via_port = _server(via_handler)
         final = Upstream("socks5", "127.0.0.1", final_port, "proxyuser", "proxypass")
         final.via = Upstream("socks5", "127.0.0.1", via_port,
                              "profile-work", "torsecret")
         sock = connect_through(final, "example.com", 443)
         try:
-            self.assertEqual(sock.recv(64), b"via-final")
+            self.assertEqual(_recv_until(sock, b"via-final"), b"via-final")
         finally:
             sock.close()
         self.assertEqual(seen["via_user"], "profile-work")   # Tor creds first
@@ -445,7 +486,7 @@ class KillSwitchTests(unittest.TestCase):
             fwd.set_blocked(True, "upstream down")
             with socket.create_connection(("127.0.0.1", fwd.port), timeout=5) as c:
                 c.sendall(b"GET http://e.com/ HTTP/1.1\r\nHost: e.com\r\n\r\n")
-                self.assertIn(b"503", c.recv(4096))
+                self.assertIn(b"503", _recv_until(c, b"503"))
             self.assertFalse(fwd.check_health_once())  # port 9 closed
             self.assertTrue(fwd.blocked)
         finally:
