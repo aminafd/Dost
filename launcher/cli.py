@@ -400,7 +400,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, KeyError, RuntimeError, VaultError) as exc:
+    except (ValueError, KeyError, RuntimeError, VaultError,
+            TimeoutError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

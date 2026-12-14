@@ -461,7 +461,7 @@ class ProfileStore:
         forwarder.start()
         return forwarder, tor, tor_port
 
-    def test_proxy(self, name: str, timeout: float = 10.0) -> dict:
+    def test_proxy(self, name: str, timeout: float = 30.0) -> dict:
         """Start the profile's forwarder (and tor if needed), look up the
         exit IP/geo through it, report latency. Used by GUI/CLI."""
         import time as _time
