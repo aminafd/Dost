@@ -207,7 +207,7 @@ def cmd_cookies(args) -> int:
         else:
             print(text)
     else:
-        text = Path(args.input).read_text()
+        text = Path(args.input).read_text(encoding="utf-8", errors="replace")
         cookies = cookies_mod.parse_cookies(text, args.format)
         count = cookies_mod.import_cookies(browser, cookies)
         print(f"imported {count} cookies into {profile.name!r} "

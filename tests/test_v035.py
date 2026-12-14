@@ -79,6 +79,16 @@ class EngineDiscoveryTests(unittest.TestCase):
                          mtime=now)
             self.assertEqual(engine_mod.find_camoufox(home=home), new)
 
+    def test_home_unresolvable_does_not_crash(self):
+        # Windows regression: env cleared -> Path.home() RuntimeError.
+        with mock.patch.object(engine_mod.Path, "home",
+                               side_effect=RuntimeError("no home")):
+            self.assertEqual(engine_mod.dost_home(),
+                             Path.cwd() / ".dost")
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertIsNone(
+                    engine_mod.find_camoufox(home=Path(tmp)))
+
     def test_missing_everywhere_returns_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(
@@ -143,7 +153,7 @@ class ProgressCallbackTests(unittest.TestCase):
 
 class PackagingTests(unittest.TestCase):
     def test_spec_builds_windowed_gui_and_console_cli(self):
-        spec = (ROOT / "dost.spec").read_text()
+        spec = (ROOT / "dost.spec").read_text(encoding="utf-8")
         self.assertIn('name="Dost"', spec)
         self.assertIn("console=False", spec)
         self.assertIn('name="DostCLI"', spec)
@@ -151,7 +161,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_release_workflow_ships_both_exes(self):
         workflow = (ROOT / ".github" / "workflows"
-                    / "release.yml").read_text()
+                    / "release.yml").read_text(encoding="utf-8")
         self.assertIn("DostCLI.exe init", workflow)       # smoke test
         self.assertIn("dist\\DostCLI.exe", workflow)      # zip + publish
         self.assertIn("dist/DostCLI.exe", workflow)

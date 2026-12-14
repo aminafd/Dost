@@ -26,6 +26,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            // android.jar stubs (Log etc.) return defaults instead
+            // of throwing "Stub!" in JVM unit tests.
+            isReturnDefaultValues = true
+        }
+    }
     packaging {
         jniLibs {
             // Tor binary (libtor.so) must be extracted to exec it.
@@ -37,6 +44,7 @@ android {
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:162.0.20261204170453")
     implementation("info.guardianproject:tor-android:0.4.9.18.1")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

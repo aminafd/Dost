@@ -62,7 +62,7 @@ def export_pack(store: ProfileStore, name: str, passphrase: str,
 
 def _read_pack(path: Path, passphrase: str) -> tuple[dict, list, str]:
     try:
-        blob = json.loads(Path(path).read_text())
+        blob = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise VaultError(f"not a .dostpack file: {exc}") from exc
     if blob.get("magic") != MAGIC or "vault" not in blob:

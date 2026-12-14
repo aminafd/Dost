@@ -37,6 +37,7 @@ import sys
 import sysconfig
 import re
 import tarfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -167,7 +168,14 @@ def download_with_resume(url: str, dest: Path, log=print, opener=None,
             if progress:
                 progress(downloaded, total or downloaded)
         break
-    part.replace(dest)
+    for attempt in range(5):
+        try:
+            part.replace(dest)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2 * (attempt + 1))  # Windows AV lock retry
     return dest
 
 

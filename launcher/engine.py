@@ -47,7 +47,16 @@ def dost_home() -> Path:
     """Data home: $DOST_HOME or ~/.dost (mirrors profiles.data_home;
     duplicated here to avoid a circular import)."""
     override = os.environ.get("DOST_HOME")
-    return Path(override).expanduser() if override else Path.home() / ".dost"
+    if override:
+        return Path(override).expanduser()
+    try:
+        return Path.home() / ".dost"
+    except RuntimeError:
+        # Windows: Path.home() needs USERPROFILE/HOMEDRIVE+HOMEPATH;
+        # a cleared environment (tests, service accounts) raises
+        # RuntimeError instead of falling back to the pwd database
+        # like POSIX. Never crash discovery over it.
+        return Path.cwd() / ".dost"
 
 
 def cache_dirs() -> list[Path]:

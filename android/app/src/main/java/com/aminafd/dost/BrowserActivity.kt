@@ -62,6 +62,7 @@ class BrowserActivity : Activity() {
                 fwd.isEnabled = canGoForward
             }
         }
+        session.open(runtime)
         val view = GeckoView(this)
         view.setSession(session)
         root.addView(view, LinearLayout.LayoutParams(

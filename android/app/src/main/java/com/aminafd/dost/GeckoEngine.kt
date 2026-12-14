@@ -233,7 +233,7 @@ object GeckoEngine {
      * (the 4-arg form below). Older versions use the 3-arg form
      * `onInstallPromptRequest(extension, permissions, origins)`. If the
      * pinned GeckoView is older, this override will not compile —
-     * drop the last parameter. InstallPromptResponse(granted,
+     * drop the last parameter. PermissionPromptResponse(granted,
      * privateBrowsingAllowed, technicalDataAllowed): we allow private
      * browsing so uBlock also covers private sessions, and decline
      * technical-data collection.
@@ -244,10 +244,10 @@ object GeckoEngine {
             permissions: Array<out String>,
             origins: Array<out String>,
             dataCollectionPermissions: Array<out String>,
-        ): GeckoResult<WebExtensionController.PromptDelegate.InstallPromptResponse> {
+        ): GeckoResult<WebExtension.PermissionPromptResponse> {
             Log.i(TAG, "auto-allowing extension install: ${extension.id}")
             return GeckoResult.fromValue(
-                WebExtensionController.PromptDelegate.InstallPromptResponse(
+                WebExtension.PermissionPromptResponse(
                     true, // permissions granted
                     true, // allowed in private browsing
                     false // no technical data collection
