@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -51,7 +52,11 @@ class ProfileStore:
 
     def __init__(self, home: Path | None = None, project_root: Path | None = None):
         self.home = Path(home) if home else data_home()
-        self.project_root = project_root or Path(__file__).resolve().parent.parent
+        # Frozen (PyInstaller) builds bundle templates under sys._MEIPASS.
+        frozen_root = getattr(sys, "_MEIPASS", None)
+        self.project_root = project_root or (
+            Path(frozen_root) if frozen_root
+            else Path(__file__).resolve().parent.parent)
         self.profiles_dir = self.home / "profiles"
         self.index_path = self.home / "profiles.json"
 
