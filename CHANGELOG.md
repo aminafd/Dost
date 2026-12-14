@@ -147,3 +147,11 @@ Initial release.
 ## License change
 
 Dost is now licensed under the Apache License 2.0 (previously MIT).
+
+## v0.3.1 — Oracle server audit fixes (2026-12-14)
+- Camoufox renamed Camoucat: engine discovery searches camoucat cache/binary, newest version wins.
+- Tor Expert Bundle libraries found via LD_LIBRARY_PATH/DYLD_LIBRARY_PATH.
+- Profile test: 30s timeout + one retry on warm Tor circuit; clean CLI errors.
+- Verified live: 81 tests on ARM64, Tor circuit isolation (different exit
+  countries per profile), Stealth Score 96/100, kill-switch block + burner
+  shred, encrypted .dostpack round-trip with no plaintext.
