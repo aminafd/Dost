@@ -143,3 +143,7 @@ Initial release.
 - POSIX idle-profile suspend/resume (SIGSTOP/SIGCONT).
 - 16 unittest tests.
 
+
+## License change
+
+Dost is now licensed under the Apache License 2.0 (previously MIT).

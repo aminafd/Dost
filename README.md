@@ -113,7 +113,7 @@ limiting profile counts. Dost takes the opposite position:
 
 | | Dost | Typical subscription tools |
 |---|---|---|
-| Source | 100% open-source (MIT) | Closed-source |
+| Source | 100% open-source (Apache-2.0) | Closed-source |
 | Data location | Local only, in `~/.dost` | Cloud-synced accounts |
 | Encryption | Your own vault passphrase; proxy credentials encrypted at rest | Vendor-managed |
 | Profiles | Unlimited, free | Tiered by plan |
@@ -257,5 +257,5 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Camoufox, Firefox, Tor, and uBlock Origin are
+Apache License 2.0 — see [LICENSE](LICENSE). Camoufox, Firefox, Tor, and uBlock Origin are
 separate projects under their own licenses; none are bundled here.
