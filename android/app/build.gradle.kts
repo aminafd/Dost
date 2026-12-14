@@ -4,7 +4,13 @@ plugins {
 
 android {
     namespace = "com.aminafd.dost"
-    compileSdk = 36
+    // GeckoView 162 + tor-android AAR metadata: minCompileSdk=37,
+    // minCompileMinorSdk=2 (verified from the AARs themselves).
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.aminafd.dost"
