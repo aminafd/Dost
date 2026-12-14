@@ -115,13 +115,20 @@ class TorManager:
         tor_data.mkdir(parents=True, exist_ok=True)
         self.log_path = self.data_dir / "tor.log"
         log_file = open(self.log_path, "ab")
+        # Expert Bundle ships libevent/libssl beside the binary; the
+        # loader only finds them via LD_LIBRARY_PATH (Linux) /
+        # DYLD_LIBRARY_PATH (macOS). Windows searches the exe dir.
+        env = dict(os.environ)
+        lib_dir = str(Path(binary).resolve().parent)
+        for var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            env[var] = lib_dir + (os.pathsep + env[var] if env.get(var) else "")
         try:
             self.process = subprocess.Popen(
                 [binary, "--SocksPort", f"{self.socks_port} IsolateSOCKSAuth",
                  "--DataDirectory", str(tor_data),
                  *tor_proxy_args(self.upstream_proxy),
                  "--Log", "notice stderr"],
-                stdout=log_file, stderr=log_file)
+                stdout=log_file, stderr=log_file, env=env)
         finally:
             log_file.close()
         deadline = time.time() + timeout
