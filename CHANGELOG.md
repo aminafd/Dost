@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.3 - 2026-12-14
+
+Engine/Tor mirroring on Dost's own GitHub releases:
+- CI fetches official Camoucat (win64 + linux64) and Tor Expert
+  Bundle (win64 + linux64 + linux-arm64) archives during the release
+  build, verifies upstream SHA256 (GitHub release digest / Tor
+  sha256sums), and attaches them unmodified with .sha256 files.
+- setup.py downloads from releases/latest/download first (no
+  api.github.com call, no 60/hr rate limit, immune to upstream
+  renames), verifies the attached .sha256, and falls back to the
+  official upstream source on mirror 404. Checksum mismatch is a
+  hard refusal, never a silent fallback. DOST_NO_MIRROR=1 /
+  DOST_MIRROR_BASE override.
+
 ## v0.3.0 - 2026-12-14
 
 Standout-features release + every critical/minor bug from the v0.2.0

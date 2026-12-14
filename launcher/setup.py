@@ -2,9 +2,15 @@
 policies next to it, and download a checksum-verified Tor Expert Bundle.
 
 Honesty notes:
-* The Camoufox browser and Tor are downloaded from their official
-  distribution points at setup time; they are not bundled in this repo
-  or the release exe (size + licensing + update cadence).
+* The Camoucat browser and Tor are downloaded at setup time; they are
+  not bundled in this repo or the release exe (size + licensing +
+  update cadence). First choice is Dost's own GitHub release mirror
+  (unmodified upstream archives + .sha256, attached by CI after
+  verifying upstream checksums) via releases/latest/download -- no
+  api.github.com call, so no 60/hr unauthenticated rate limit and no
+  breakage if upstream renames/moves. Fallback is the official
+  upstream distribution point. DOST_NO_MIRROR=1 skips the mirror;
+  DOST_MIRROR_BASE overrides its base URL (forks).
 * Tor: version is PINNED below. The archive's SHA256 is checked against
   Tor Project's sha256sums-signed-build.txt fetched over HTTPS from
   dist.torproject.org. We do not GPG-verify that sums file (no gpg
@@ -25,7 +31,9 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import re
 import tarfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -77,6 +85,72 @@ def _download(url: str, dest: Path, opener=None) -> None:
         shutil.copyfileobj(response, fh, length=1 << 20)
 
 
+# --- Dost release mirror -------------------------------------------------
+# CI attaches unmodified upstream archives to each Dost release:
+#   camoucat-<tag>.zip + camoucat-<tag>.zip.sha256
+#   tor-<tag>.tar.gz   + tor-<tag>.tar.gz.sha256
+# (win64 + linux64 engine; win64 + linux64 + linux-arm64 Tor -- other
+# platforms 404 on the mirror and fall back upstream automatically.)
+MIRROR_BASE = "https://github.com/aminafd/Dost/releases/latest/download"
+
+
+class MirrorChecksumError(RuntimeError):
+    """Mirror archive downloaded but SHA256 mismatched: refuse outright
+    (never silently fall back -- a mismatch means tampering/corruption)."""
+
+
+def mirror_base() -> str:
+    return os.environ.get("DOST_MIRROR_BASE", MIRROR_BASE).rstrip("/")
+
+
+def mirror_platform(system: str | None = None,
+                    machine: str | None = None) -> str:
+    system = (system or platform.system()).lower()
+    machine = (machine or platform.machine()).lower()
+    arch = {"x86_64": "64", "amd64": "64",
+            "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+    os_name = {"windows": "win", "linux": "linux", "darwin": "macos"}.get(system)
+    if not arch or not os_name:
+        raise RuntimeError(f"no mirror asset for {system}/{machine}")
+    if os_name == "win":
+        return "win64" if arch == "64" else "win-arm64"
+    if os_name == "linux":
+        return "linux64" if arch == "64" else "linux-arm64"
+    return "macos-x64" if arch == "64" else "macos-arm64"
+
+
+def parse_sha256_file(text: str) -> str:
+    """First 64-hex token of a .sha256 file ('<hash>  <filename>')."""
+    match = re.search(r"\b[0-9a-fA-F]{64}\b", text)
+    if not match:
+        raise RuntimeError("no SHA256 digest in .sha256 file")
+    return match.group(0).lower()
+
+
+def _mirror_fetch(filename: str, dest: Path, log=print, opener=None) -> Path:
+    """Download <mirror>/<filename> after fetching its .sha256 first
+    (so a 404 platform fails fast, before a 1.25 GB download), then
+    verify. Raises MirrorChecksumError on mismatch; any other error
+    means 'mirror unavailable' and the caller falls back upstream."""
+    if os.environ.get("DOST_NO_MIRROR") == "1":
+        raise RuntimeError("mirror disabled via DOST_NO_MIRROR=1")
+    base = mirror_base()
+    open_url = opener or (lambda u: urllib.request.urlopen(
+        urllib.request.Request(u, headers={"User-Agent": "Dost"}),
+        timeout=120))
+    with open_url(f"{base}/{filename}.sha256") as resp:
+        expected = parse_sha256_file(resp.read().decode(errors="replace"))
+    log(f"downloading {filename} from Dost release mirror ...")
+    _download(f"{base}/{filename}", dest, opener)
+    try:
+        verify_sha256(dest, expected)
+    except RuntimeError as exc:
+        dest.unlink(missing_ok=True)
+        raise MirrorChecksumError(str(exc)) from exc
+    log("mirror SHA256 verified")
+    return dest
+
+
 def download_tor(home: Path, log=print, opener=None) -> Path:
     """Download + verify + extract Tor into <home>/tor-bundle. Returns
     the tor binary path. Idempotent: returns existing binary if present."""
@@ -88,13 +162,22 @@ def download_tor(home: Path, log=print, opener=None) -> Path:
     filename = tor_bundle_name()
     bundle_dir.mkdir(parents=True, exist_ok=True)
     archive = bundle_dir / filename
-    log(f"downloading Tor Expert Bundle {TOR_VERSION} ({filename}) ...")
-    _download(f"{TOR_BASE}/{filename}", archive, opener)
-    log("fetching Tor Project sha256sums and verifying ...")
-    sums_path = bundle_dir / "sha256sums-signed-build.txt"
-    _download(f"{TOR_BASE}/sha256sums-signed-build.txt", sums_path, opener)
-    expected = parse_sha256sums(sums_path.read_text(errors="replace"), filename)
-    verify_sha256(archive, expected)
+    try:
+        mirror_name = f"tor-{mirror_platform()}.tar.gz"
+        _mirror_fetch(mirror_name, archive, log=log, opener=opener)
+    except MirrorChecksumError:
+        raise
+    except Exception as exc:
+        log(f"Dost mirror unavailable for Tor ({exc}); "
+            "falling back to dist.torproject.org")
+        log(f"downloading Tor Expert Bundle {TOR_VERSION} ({filename}) ...")
+        _download(f"{TOR_BASE}/{filename}", archive, opener)
+        log("fetching Tor Project sha256sums and verifying ...")
+        sums_path = bundle_dir / "sha256sums-signed-build.txt"
+        _download(f"{TOR_BASE}/sha256sums-signed-build.txt", sums_path, opener)
+        expected = parse_sha256sums(
+            sums_path.read_text(errors="replace"), filename)
+        verify_sha256(archive, expected)
     log("checksum OK; extracting ...")
     with tarfile.open(archive, "r:gz") as tar:
         _safe_extract(tar, bundle_dir)
@@ -159,32 +242,7 @@ def select_camoucat_asset(release: dict, system=None, machine=None) -> dict:
                        f"{release.get('tag_name', '?')}")
 
 
-def download_engine(home: Path, log=print, opener=None) -> Path:
-    """Download the Camoucat release archive directly (no Python/pip
-    needed -- the frozen Dost.exe path). Extracts to <home>/engine."""
-    home = Path(home)
-    engine_dir = home / "engine"
-    existing = engine_mod._search(engine_dir)
-    if existing:
-        return existing
-    open_url = opener or (lambda u: urllib.request.urlopen(
-        urllib.request.Request(u, headers={"User-Agent": "Dost",
-                                           "Accept": "application/vnd.github+json"}),
-        timeout=120))
-    log("checking latest Camoucat release ...")
-    with open_url(CAMOUCAT_RELEASES_API) as resp:
-        release = json.loads(resp.read().decode())
-    asset = select_camoucat_asset(release)
-    engine_dir.mkdir(parents=True, exist_ok=True)
-    archive = engine_dir / asset["name"]
-    log(f"downloading {asset['name']} (large, ~1.25 GB with fonts) ...")
-    _download(asset["browser_download_url"], archive, opener)
-    digest = asset.get("digest") or ""
-    if digest.startswith("sha256:"):
-        log("verifying SHA256 from GitHub release metadata ...")
-        verify_sha256(archive, digest.split(":", 1)[1])
-    else:
-        log("no SHA256 in release metadata; trusting HTTPS to GitHub")
+def _extract_engine_zip(archive: Path, engine_dir: Path, log=print) -> Path:
     log("extracting engine ...")
     with zipfile.ZipFile(archive) as zf:
         dest = engine_dir.resolve()
@@ -201,6 +259,47 @@ def download_engine(home: Path, log=print, opener=None) -> Path:
         binary.chmod(binary.stat().st_mode | 0o111)
     log(f"engine ready: {binary}")
     return binary
+
+
+def download_engine(home: Path, log=print, opener=None) -> Path:
+    """Download the Camoucat release archive directly (no Python/pip
+    needed -- the frozen Dost.exe path). Extracts to <home>/engine.
+    Order: Dost release mirror (no API, checksum-verified) -> upstream
+    GitHub API latest release."""
+    home = Path(home)
+    engine_dir = home / "engine"
+    existing = engine_mod._search(engine_dir)
+    if existing:
+        return existing
+    engine_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        mirror_name = f"camoucat-{mirror_platform()}.zip"
+        archive = _mirror_fetch(mirror_name, engine_dir / mirror_name,
+                                log=log, opener=opener)
+        return _extract_engine_zip(archive, engine_dir, log=log)
+    except MirrorChecksumError:
+        raise
+    except Exception as exc:
+        log(f"Dost mirror unavailable for engine ({exc}); "
+            "falling back to upstream Camoucat release")
+    open_url = opener or (lambda u: urllib.request.urlopen(
+        urllib.request.Request(u, headers={"User-Agent": "Dost",
+                                           "Accept": "application/vnd.github+json"}),
+        timeout=120))
+    log("checking latest Camoucat release ...")
+    with open_url(CAMOUCAT_RELEASES_API) as resp:
+        release = json.loads(resp.read().decode())
+    asset = select_camoucat_asset(release)
+    archive = engine_dir / asset["name"]
+    log(f"downloading {asset['name']} (large, ~1.25 GB with fonts) ...")
+    _download(asset["browser_download_url"], archive, opener)
+    digest = asset.get("digest") or ""
+    if digest.startswith("sha256:"):
+        log("verifying SHA256 from GitHub release metadata ...")
+        verify_sha256(archive, digest.split(":", 1)[1])
+    else:
+        log("no SHA256 in release metadata; trusting HTTPS to GitHub")
+    return _extract_engine_zip(archive, engine_dir, log=log)
 
 
 def externally_managed() -> bool:

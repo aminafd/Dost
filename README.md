@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.3.2, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.3.3, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -60,7 +60,16 @@ python3 -m launcher setup
 ```
 
 That downloads the Camoucat engine directly (no Python needed for
-Dost.exe; from source it pip-installs `camoucat[geoip]` into a venv),
+Dost.exe; from source it pip-installs `camoucat[geoip]` into a venv).
+Engine and Tor archives come first from Dost's own GitHub release
+mirror (`releases/latest/download/camoucat-<platform>.zip`,
+`tor-<platform>.tar.gz`, each with a `.sha256` verified before
+extracting) -- unmodified upstream Camoucat (MPL-2.0) and Tor
+(BSD-3-Clause) archives that CI checksum-verified against upstream
+before attaching. This avoids the unauthenticated api.github.com
+60-requests/hour rate limit and upstream rename/move breakage;
+platforms without a mirrored asset fall back to the official
+upstream source automatically (`DOST_NO_MIRROR=1` forces upstream).
 copies `distribution/policies.json` next to the engine binary (Firefox
 enterprise-policy location; force-installs uBlock Origin, disables
 telemetry/updates — verify at `about:policies`), and downloads a pinned
