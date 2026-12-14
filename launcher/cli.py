@@ -130,6 +130,29 @@ def cmd_profile(args) -> int:
         profile = dostpack.import_pack(store, Path(args.input), passphrase,
                                        new_name=args.new_name)
         print(f"imported profile {profile.name!r} (proxy={profile.proxy_mode})")
+    elif args.action == "split":
+        profile = store.get(args.name)
+        rules = [dict(r) for r in profile.split_rules]
+        if args.split_action == "list":
+            if not rules:
+                print(f"no split rules for {args.name!r}")
+            for rule in rules:
+                print(f"{rule['pattern']}\t-> {rule['route']}")
+            from .settings import SettingsStore
+            enabled = SettingsStore(store.home).get("split_tunneling")
+            print(f"split_tunneling feature: {'on' if enabled else 'off'}"
+                  + ("" if enabled else
+                     " (rules inactive until: dost settings set "
+                     "split_tunneling on)"))
+        elif args.split_action == "add":
+            rules = [r for r in rules if r["pattern"] != args.pattern]
+            rules.append({"pattern": args.pattern, "route": args.route})
+            store.update(args.name, split_rules=rules)
+            print(f"split rule: {args.pattern} -> {args.route} "
+                  f"on {args.name!r}")
+        elif args.split_action == "clear":
+            store.update(args.name, split_rules=[])
+            print(f"split rules cleared for {args.name!r}")
     elif args.action in ("suspend", "resume"):
         hib = HibernationManager(store.home)
         getattr(hib, args.action)(args.name)
@@ -273,6 +296,51 @@ def cmd_vault(args) -> int:
     return 0
 
 
+def cmd_settings(args) -> int:
+    from .settings import SettingsStore
+    store = _store(args)
+    settings = SettingsStore(store.home)
+    if args.action == "list":
+        for item in settings.describe():
+            state = "on " if item["enabled"] else "off"
+            extra = " (env override)" if item["env_override"] else ""
+            print(f"{item['name']:<18} {state}{extra}  {item['label']}")
+            print(f"{'':<18}     {item['help']}")
+    elif args.action == "get":
+        print("on" if settings.get(args.key) else "off")
+    elif args.action == "set":
+        value = args.value.lower() in ("on", "true", "1", "yes")
+        settings.set(args.key, value)
+        print(f"{args.key} = {'on' if value else 'off'}")
+    return 0
+
+
+def cmd_receipts(args) -> int:
+    from . import receipts as receipts_mod
+    store = _store(args)
+    if args.verify:
+        result = receipts_mod.verify_chain(store.home, args.name)
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
+    if args.export:
+        dest = receipts_mod.export_receipts(store.home, args.name,
+                                            Path(args.export))
+        print(f"exported receipts to {dest}")
+        return 0
+    entries = receipts_mod.read_entries(store.home, args.name)
+    if not entries:
+        print(f"no receipts for {args.name!r} "
+              "(feature off, or profile never launched)")
+    for entry in entries:
+        print(json.dumps(entry, ensure_ascii=False))
+    return 0
+
+
+def cmd_serve(args) -> int:
+    from .automation import serve
+    return serve(_store(args), port=args.port, token=args.token or "")
+
+
 def cmd_gui(args) -> int:
     from .gui import run_gui
     return run_gui(_store(args))
@@ -343,6 +411,16 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--force", action="store_true",
                         help="override the kill-switch pre-flight gate")
     launch.add_argument("browser_args", nargs="*", help="extra args passed to the browser")
+    split = prof_sub.add_parser(
+        "split", help="per-site split tunneling rules (feature-gated)")
+    split.add_argument("name")
+    split_sub = split.add_subparsers(dest="split_action", required=True)
+    split_sub.add_parser("list")
+    split_add = split_sub.add_parser("add")
+    split_add.add_argument("pattern",
+                           help="example.com | *.example.com | substring")
+    split_add.add_argument("route", choices=["direct", "tor", "proxy"])
+    split_sub.add_parser("clear")
     prof.set_defaults(func=cmd_profile)
 
     tor = sub.add_parser("tor")
@@ -393,6 +471,32 @@ def build_parser() -> argparse.ArgumentParser:
                           default="auto")
     c_import.add_argument("--input", required=True, help="import source file")
     cookies.set_defaults(func=cmd_cookies)
+
+    settings = sub.add_parser("settings",
+                              help="user-choice feature on/off switches")
+    settings_sub = settings.add_subparsers(dest="action", required=True)
+    settings_sub.add_parser("list")
+    s_get = settings_sub.add_parser("get")
+    s_get.add_argument("key")
+    s_set = settings_sub.add_parser("set")
+    s_set.add_argument("key")
+    s_set.add_argument("value", choices=["on", "off"])
+    settings.set_defaults(func=cmd_settings)
+
+    receipts = sub.add_parser("receipts",
+                              help="tamper-evident launch receipts")
+    receipts.add_argument("name")
+    receipts.add_argument("--export", help="copy chain to this file")
+    receipts.add_argument("--verify", action="store_true",
+                          help="verify hash chain, exit 1 if broken")
+    receipts.set_defaults(func=cmd_receipts)
+
+    serve = sub.add_parser(
+        "serve", help="local automation API (feature-gated, loopback)")
+    serve.add_argument("--port", type=int, default=9222)
+    serve.add_argument("--token", required=True,
+                       help="bearer token clients must present")
+    serve.set_defaults(func=cmd_serve)
     return parser
 
 

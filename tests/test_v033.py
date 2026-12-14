@@ -78,7 +78,7 @@ class EngineMirrorTests(unittest.TestCase):
             seen.append(url)
             if url.endswith(".sha256"):
                 return io.BytesIO(f"{digest}  x.zip\n".encode())
-            if "aminafd/Dost/releases/download/mirror-latest/camoucat-" in url:
+            if "fazalafd/Dost/releases/download/mirror-latest/camoucat-" in url:
                 return io.BytesIO(payload)
             raise AssertionError(f"unexpected URL {url}")
 
@@ -98,7 +98,7 @@ class EngineMirrorTests(unittest.TestCase):
             "digest": f"sha256:{digest}"}]}
 
         def opener(url):
-            if "aminafd/Dost" in url:
+            if "fazalafd/Dost" in url:
                 return _404(url)
             if "api.github.com" in url:
                 return io.BytesIO(json.dumps(release).encode())
@@ -139,7 +139,7 @@ class TorMirrorTests(unittest.TestCase):
             seen.append(url)
             if url.endswith(".sha256"):
                 return io.BytesIO(f"{digest}  tor.tar.gz\n".encode())
-            if "aminafd/Dost/releases/download/mirror-latest/tor-" in url:
+            if "fazalafd/Dost/releases/download/mirror-latest/tor-" in url:
                 return io.BytesIO(payload)
             raise AssertionError(f"unexpected URL {url}")
 
@@ -155,7 +155,7 @@ class TorMirrorTests(unittest.TestCase):
         sums = f"{hashlib.sha256(payload).hexdigest()}  {filename}\n".encode()
 
         def opener(url):
-            if "aminafd/Dost" in url:
+            if "fazalafd/Dost" in url:
                 return _404(url)
             if url.endswith("sha256sums-signed-build.txt"):
                 return io.BytesIO(sums)

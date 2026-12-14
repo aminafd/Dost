@@ -101,6 +101,8 @@ def import_pack(store: ProfileStore, path: Path, passphrase: str,
         proxy_url=data.get("proxy_url", ""),
         tags=data.get("tags", []), notes=data.get("notes", ""),
         kill_switch=data.get("kill_switch", True))
+    if data.get("split_rules"):
+        profile = store.update(name, split_rules=data["split_rules"])
     if cookies:
         cookies_mod.import_cookies(store.browser_dir(name), cookies)
     if user_js:

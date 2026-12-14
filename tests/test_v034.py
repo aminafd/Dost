@@ -112,15 +112,15 @@ class MirrorUrlTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(
                 setup_mod.mirror_base(),
-                "https://github.com/aminafd/Dost/releases/download/mirror-latest")
+                "https://github.com/fazalafd/Dost/releases/download/mirror-latest")
             self.assertEqual(setup_mod.mirror_bases(),
                              [setup_mod.MIRROR_BASE,
                               setup_mod.LEGACY_MIRROR_BASE])
         with mock.patch.dict(os.environ,
-                             {"DOST_MIRROR_BASE": "https://github.com/aminafd/dost-engine/releases/download/latest/"}):
+                             {"DOST_MIRROR_BASE": "https://github.com/fazalafd/dost-engine/releases/download/latest/"}):
             self.assertEqual(
                 setup_mod.mirror_bases(),
-                ["https://github.com/aminafd/dost-engine/releases/download/latest"])
+                ["https://github.com/fazalafd/dost-engine/releases/download/latest"])
 
     def test_engine_tar_xz_first_from_mirror_latest(self):
         payload = _tar_xz_bytes()
@@ -138,7 +138,7 @@ class MirrorUrlTests(unittest.TestCase):
                 Path(tmp), log=lambda *a: None, opener=opener)
             self.assertEqual(binary.name, "camoucat-bin")
         self.assertTrue(seen[0].startswith(
-            "https://github.com/aminafd/Dost/releases/download/mirror-latest/"
+            "https://github.com/fazalafd/Dost/releases/download/mirror-latest/"
             "camoucat-"), seen)
         self.assertTrue(seen[0].endswith(".tar.xz.sha256"), seen)
         self.assertFalse(any("api.github.com" in u for u in seen))

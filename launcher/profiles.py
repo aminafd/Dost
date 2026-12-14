@@ -1,8 +1,10 @@
 """Isolated browser profiles: metadata, template seeding, launch."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import re
 import shutil
 import subprocess
@@ -13,7 +15,9 @@ from pathlib import Path
 
 from . import engine as engine_mod
 from .fingerprint import camou_config_env, generate_fingerprint
-from .proxy_router import ProxyForwarder, Upstream, parse_proxy_input
+from .proxy_router import (SPLIT_ROUTES, ProxyForwarder, Upstream,
+                           parse_proxy_input)
+from .settings import SettingsStore
 from .tor_manager import TorManager, profile_credentials
 from .vault import Vault
 
@@ -50,6 +54,10 @@ class Profile:
     # block on upstream drop. Default ON for proxied profiles; the
     # gate can be overridden per launch with --force.
     kill_switch: bool = True
+    # Per-site split tunneling rules (v0.4): [{"pattern": "bank.com",
+    # "route": "direct"|"tor"|"proxy"}]. Only applied when the
+    # split_tunneling feature is ON in settings.
+    split_rules: list = field(default_factory=list)
     geo_cache: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
@@ -65,6 +73,67 @@ class Profile:
             raise ValueError(f"proxy_mode must be one of {PROXY_MODES}")
         if self.proxy_mode in ("custom",) + CHAIN_MODES and not self.proxy_url:
             raise ValueError(f"{self.proxy_mode} proxy mode needs proxy_url")
+        for rule in self.split_rules or []:
+            if not isinstance(rule, dict) or not rule.get("pattern"):
+                raise ValueError("split rule needs a pattern")
+            if rule.get("route") not in SPLIT_ROUTES:
+                raise ValueError(f"split route must be one of {SPLIT_ROUTES}")
+
+
+_INDEX_LOCKS: dict[str, threading.RLock] = {}
+_INDEX_LOCKS_GUARD = threading.Lock()
+_LOCK_STATE = threading.local()
+
+
+def _index_thread_lock(path: Path) -> threading.RLock:
+    key = str(Path(path).resolve())
+    with _INDEX_LOCKS_GUARD:
+        return _INDEX_LOCKS.setdefault(key, threading.RLock())
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path):
+    """Cross-process exclusive lock (fcntl / msvcrt), best-effort on
+    exotic platforms. Re-entrant per thread via _LOCK_STATE depth so
+    nested store calls (get -> migrate) cannot self-deadlock."""
+    depth = getattr(_LOCK_STATE, "depth", 0)
+    if depth:
+        _LOCK_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _LOCK_STATE.depth = depth
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass  # thread lock still applies; never crash on locking
+        _LOCK_STATE.depth = 1
+        try:
+            yield
+        finally:
+            _LOCK_STATE.depth = 0
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+    finally:
+        fh.close()
 
 
 class ProfileStore:
@@ -150,6 +219,10 @@ class ProfileStore:
         migrated profile names."""
         if not self.vault_passphrase:
             return []
+        with self._locked_index():
+            return self._migrate_locked()
+
+    def _migrate_locked(self) -> list[str]:
         index = self._load_index()
         migrated = []
         for name, data in index.items():
@@ -199,19 +272,33 @@ class ProfileStore:
                 profile.proxy_credential_ref = ""
 
     # -- CRUD ----------------------------------------------------------
+    @contextlib.contextmanager
+    def _locked_index(self):
+        """Hold thread + file lock across a load-modify-save cycle so
+        GUI + CLI (or two dialogs) cannot silently lose a profile.
+        Every mutating method runs inside this."""
+        with _index_thread_lock(self.index_path):
+            with _file_lock(self.home / "profiles.json.lock"):
+                yield
+
     def _load_index(self) -> dict:
         if self.index_path.exists():
-            return json.loads(self.index_path.read_text())
+            return json.loads(self.index_path.read_text(encoding="utf-8"))
         return {}
 
     def _save_index(self, index: dict) -> None:
+        # Atomic replace: a crash mid-write never truncates the index.
         self.home.mkdir(parents=True, exist_ok=True)
-        self.index_path.write_text(json.dumps(index, indent=2))
+        tmp = self.index_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(index, indent=2), encoding="utf-8")
+        os.replace(tmp, self.index_path)
 
     def create(self, name: str, seed: str | None = None, os_name: str | None = None,
                proxy_mode: str = "none", proxy_url: str = "",
                tags: list | None = None, notes: str = "",
-               kill_switch: bool = True) -> Profile:
+               kill_switch: bool | None = None) -> Profile:
+        if kill_switch is None:
+            kill_switch = SettingsStore(self.home).get("kill_switch")
         profile = Profile(name=name, seed=seed or name, os_name=os_name,
                           proxy_mode=proxy_mode, proxy_url=proxy_url,
                           tags=list(tags or []), notes=notes,
@@ -219,14 +306,15 @@ class ProfileStore:
         if proxy_mode in ("custom",) + CHAIN_MODES and proxy_url:
             self._store_proxy(profile, proxy_url)
         profile.validate()
-        index = self._load_index()
-        if name in index:
-            raise ValueError(f"profile already exists: {name}")
-        browser = self.browser_dir(name)
-        browser.mkdir(parents=True, exist_ok=False)
-        self._seed_template(browser)
-        index[name] = asdict(profile)
-        self._save_index(index)
+        with self._locked_index():
+            index = self._load_index()
+            if name in index:
+                raise ValueError(f"profile already exists: {name}")
+            browser = self.browser_dir(name)
+            browser.mkdir(parents=True, exist_ok=False)
+            self._seed_template(browser)
+            index[name] = asdict(profile)
+            self._save_index(index)
         return profile
 
     def get(self, name: str) -> Profile:
@@ -243,7 +331,16 @@ class ProfileStore:
 
     def update(self, name: str, *, os_name=None, proxy_mode=None,
                proxy_url=None, tags=None, notes=None, seed=None,
-               kill_switch=None) -> Profile:
+               kill_switch=None, split_rules=None) -> Profile:
+        with self._locked_index():
+            return self._update_locked(
+                name, os_name=os_name, proxy_mode=proxy_mode,
+                proxy_url=proxy_url, tags=tags, notes=notes, seed=seed,
+                kill_switch=kill_switch, split_rules=split_rules)
+
+    def _update_locked(self, name: str, *, os_name=None, proxy_mode=None,
+                       proxy_url=None, tags=None, notes=None, seed=None,
+                       kill_switch=None, split_rules=None) -> Profile:
         index = self._load_index()
         if name not in index:
             raise KeyError(f"no such profile: {name}")
@@ -251,6 +348,8 @@ class ProfileStore:
         old_ref = profile.proxy_credential_ref
         if kill_switch is not None:
             profile.kill_switch = bool(kill_switch)
+        if split_rules is not None:
+            profile.split_rules = [dict(r) for r in split_rules]
         if os_name is not None:
             profile.os_name = os_name or None
         if seed is not None:
@@ -286,6 +385,11 @@ class ProfileStore:
         notes; optionally copy cookies/session files too."""
         import secrets as _secrets
         source = self.get(name)
+        with self._locked_index():
+            return self._clone_locked(source, name, new_name, copy_session)
+
+    def _clone_locked(self, source, name, new_name, copy_session):
+        import secrets as _secrets
         index = self._load_index()
         if new_name in index:
             raise ValueError(f"profile already exists: {new_name}")
@@ -304,7 +408,8 @@ class ProfileStore:
             proxy_credential_ref=source.proxy_credential_ref,
             firefox_version=source.firefox_version,
             tags=list(source.tags), notes=source.notes,
-            kill_switch=source.kill_switch)
+            kill_switch=source.kill_switch,
+            split_rules=[dict(r) for r in source.split_rules])
         clone.validate()
         # Copy vault credentials under the clone's own ref when unlocked.
         if source.proxy_credential_ref and self.vault_passphrase:
@@ -328,12 +433,13 @@ class ProfileStore:
         return clone
 
     def delete(self, name: str) -> None:
-        index = self._load_index()
-        if name not in index:
-            raise KeyError(f"no such profile: {name}")
-        ref = index[name].get("proxy_credential_ref", "")
-        del index[name]
-        self._save_index(index)
+        with self._locked_index():
+            index = self._load_index()
+            if name not in index:
+                raise KeyError(f"no such profile: {name}")
+            ref = index[name].get("proxy_credential_ref", "")
+            del index[name]
+            self._save_index(index)
         self._delete_secret(ref)
         shutil.rmtree(self.profile_dir(name), ignore_errors=True)
 
@@ -349,7 +455,7 @@ class ProfileStore:
     def _proxy_prefs(self, profile: Profile, forwarder_port: int | None,
                      tor_port: int) -> list[str]:
         prefs = ['user_pref("network.proxy.socks_remote_dns", true);']
-        if profile.proxy_mode == "none":
+        if profile.proxy_mode == "none" and forwarder_port is None:
             prefs.append('user_pref("network.proxy.type", 0);')
         else:
             # Both tor and custom go through the local ProxyForwarder.
@@ -399,10 +505,11 @@ class ProfileStore:
             return
         apply_geo(config, geo)
         profile.geo_cache = geo.to_dict()
-        index = self._load_index()
-        if profile.name in index:
-            index[profile.name]["geo_cache"] = profile.geo_cache
-            self._save_index(index)
+        with self._locked_index():
+            index = self._load_index()
+            if profile.name in index:
+                index[profile.name]["geo_cache"] = profile.geo_cache
+                self._save_index(index)
 
     # -- forwarder / tor wiring ------------------------------------------
     def _tor_upstream(self, profile: Profile, tor_port: int) -> Upstream:
@@ -427,11 +534,17 @@ class ProfileStore:
         proxy_then_tor so it never clashes with the plain-Tor daemon.
         """
         mode = profile.proxy_mode
-        if mode == "none":
+        split_active = bool(
+            profile.split_rules
+            and SettingsStore(self.home).get("split_tunneling"))
+        if mode == "none" and not split_active:
             return None, None, 9050
         tor = None
         tor_port = 9050
-        if mode == "custom":
+        upstream = None  # default route; None = direct
+        if mode == "none":
+            upstream = None
+        elif mode == "custom":
             upstream = self.resolve_upstream(profile)
         elif mode == "tor":
             tor = TorManager(self.home, socks_port=tor_port,
@@ -457,7 +570,29 @@ class ProfileStore:
             upstream = self._tor_upstream(profile, tor_port)
         else:  # pragma: no cover - validate() guards
             raise ValueError(f"unknown proxy_mode {mode!r}")
-        forwarder = ProxyForwarder(upstream, kill_switch=profile.kill_switch)
+        split_rules = split_routes = None
+        if split_active:
+            split_rules = profile.split_rules
+            routes_needed = {r.get("route") for r in split_rules}
+            split_routes = {"direct": None}
+            if "tor" in routes_needed:
+                if tor is None:
+                    tor = TorManager(self.home, socks_port=tor_port,
+                                     project_root=self.project_root)
+                    tor.start()
+                split_routes["tor"] = self._tor_upstream(profile, tor_port)
+            if "proxy" in routes_needed:
+                if not profile.proxy_url:
+                    raise ValueError(
+                        "split rule routes via 'proxy' but the profile "
+                        "has no custom proxy_url")
+                proxy_up = self.resolve_upstream(profile)
+                if mode == "tor_then_proxy":
+                    proxy_up.via = self._tor_upstream(profile, tor_port)
+                split_routes["proxy"] = proxy_up
+        forwarder = ProxyForwarder(
+            upstream, kill_switch=profile.kill_switch,
+            split_rules=split_rules, split_routes=split_routes)
         forwarder.start()
         return forwarder, tor, tor_port
 
@@ -598,7 +733,8 @@ class ProfileStore:
 
     def launch(self, name: str, extra_args: list[str] | None = None,
                detach: bool = False, on_started=None,
-               geoip: bool = True, force: bool = False) -> subprocess.Popen:
+               geoip: bool = True, force: bool = False,
+               on_forwarder=None) -> subprocess.Popen:
         """Exec the Camoufox binary directly (no Playwright).
 
         Foreground by default: the launcher supervises the proxy forwarder /
@@ -618,7 +754,8 @@ class ProfileStore:
         profile = self.get(name)
         return self._launch_profile(
             profile, self.browser_dir(name), extra_args=extra_args,
-            detach=detach, on_started=on_started, geoip=geoip, force=force)
+            detach=detach, on_started=on_started, geoip=geoip, force=force,
+            on_forwarder=on_forwarder)
 
     def launch_burner(self, proxy_mode: str = "tor", proxy_url: str = "",
                       os_name: str | None = None,
@@ -655,7 +792,8 @@ class ProfileStore:
     def _launch_profile(self, profile: Profile, browser_dir: Path,
                         extra_args=None, detach: bool = False,
                         on_started=None, geoip: bool = True,
-                        force: bool = False) -> subprocess.Popen:
+                        force: bool = False,
+                        on_forwarder=None) -> subprocess.Popen:
         name = profile.name
         if detach and profile.proxy_mode in PROXIED_MODES:
             raise ValueError(
@@ -676,8 +814,25 @@ class ProfileStore:
 
         forwarder: ProxyForwarder | None = None
         tor: TorManager | None = None
+        is_burner = profile.name.startswith("burner-")
+
+        def receipt(event, **fields):
+            if is_burner:
+                return  # zero-trace: burner writes no receipts
+            try:
+                from . import receipts as receipts_mod
+                base = {"proxy_mode": profile.proxy_mode,
+                        "seed_hash": receipts_mod.seed_hash(profile.seed),
+                        "kill_switch": profile.kill_switch}
+                receipts_mod.append_receipt(
+                    self.home, profile.name, event, {**base, **fields})
+            except Exception:
+                pass  # receipts never block a launch
+
         try:
             forwarder, tor, tor_port = self._start_forwarder(profile)
+            if on_forwarder is not None and forwarder is not None:
+                on_forwarder(forwarder)
             self._write_managed_prefs(
                 profile,
                 self._proxy_prefs(profile, forwarder.port if forwarder else None, tor_port),
@@ -689,11 +844,20 @@ class ProfileStore:
             geoip_enabled = bool(geoip and forwarder is not None
                                  and os.environ.get("DOST_GEOIP", "1") != "0")
             gate_geo = None
-            if (profile.kill_switch and forwarder is not None and not force):
-                report = self.kill_switch_gate(
-                    profile, forwarder.port, config,
-                    geoip_enabled=geoip_enabled)
+            if (profile.kill_switch and forwarder is not None
+                    and forwarder.upstream is not None and not force):
+                try:
+                    report = self.kill_switch_gate(
+                        profile, forwarder.port, config,
+                        geoip_enabled=geoip_enabled)
+                except RuntimeError as exc:
+                    receipt("kill_switch_blocked", detail=str(exc)[:300])
+                    raise
                 gate_geo = report.get("geo")
+                receipt("kill_switch_passed",
+                        exit_ip=report.get("exit_ip"),
+                        exit_country=getattr(gate_geo, "country", None),
+                        exit_timezone=getattr(gate_geo, "timezone", None))
                 for warning in report["warnings"]:
                     print(f"kill switch warning: {warning}", file=sys.stderr)
             if geoip_enabled:
@@ -702,10 +866,11 @@ class ProfileStore:
                     from .geoip import apply_geo
                     apply_geo(config, gate_geo)
                     profile.geo_cache = gate_geo.to_dict()
-                    index = self._load_index()
-                    if profile.name in index:
-                        index[profile.name]["geo_cache"] = profile.geo_cache
-                        self._save_index(index)
+                    with self._locked_index():
+                        index = self._load_index()
+                        if profile.name in index:
+                            index[profile.name]["geo_cache"] = profile.geo_cache
+                            self._save_index(index)
                 else:
                     self._apply_geoip(profile, config, forwarder.port)
             env = {**os.environ, **camou_config_env(config)}
@@ -716,6 +881,11 @@ class ProfileStore:
             # not just the main PID. Windows has no equivalent here.
             proc = subprocess.Popen(cmd, env=env,
                                     start_new_session=(os.name == "posix"))
+            from . import receipts as _receipts_mod
+            receipt("launch_started", pid=proc.pid,
+                    forwarder_port=forwarder.port if forwarder else None,
+                    split_tunneling=bool(forwarder and forwarder.split_rules),
+                    **_receipts_mod.engine_stamp(binary))
             if on_started is not None:
                 on_started(proc)
             if detach:
@@ -724,6 +894,8 @@ class ProfileStore:
                 proc.wait()
             except KeyboardInterrupt:
                 proc.terminate()
+            receipt("launch_exit", pid=proc.pid,
+                    returncode=proc.returncode)
             return proc
         finally:
             if forwarder:

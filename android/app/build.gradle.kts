@@ -50,7 +50,7 @@ android {
 dependencies {
     implementation("org.mozilla.geckoview:geckoview:162.0.20261204170453")
     implementation("info.guardianproject:tor-android:0.4.9.18.1")
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

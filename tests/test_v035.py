@@ -167,7 +167,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("dist/DostCLI.exe", workflow)
 
     def test_mirror_base_not_pointed_at_uncreated_repo(self):
-        self.assertIn("aminafd/Dost/releases/download/mirror-latest",
+        self.assertIn("fazalafd/Dost/releases/download/mirror-latest",
                       setup_mod.MIRROR_BASE)
 
 

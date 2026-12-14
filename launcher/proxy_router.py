@@ -440,10 +440,42 @@ def _forward_body(src: _Buffered, dst: _Buffered, kind: str, length: int) -> Non
             dst.sendall(src.read_exact(size + 2))  # data + CRLF
 
 
+SPLIT_ROUTES = ("direct", "tor", "proxy")
+
+
+def split_route_for(host: str, rules: list[dict] | None) -> str | None:
+    """First matching split rule's route for a hostname, or None.
+    Pattern forms match URL routing: example.com (host+subdomains),
+    *.example.com (subdomains only), substring."""
+    host = (host or "").lower().strip("[]")
+    for rule in rules or []:
+        pattern = (rule.get("pattern") or "").strip().lower()
+        route = rule.get("route")
+        if not pattern or route not in SPLIT_ROUTES:
+            continue
+        if pattern.startswith("*."):
+            if host.endswith(pattern[1:]) and host != pattern[2:]:
+                return route
+        elif "." in pattern:
+            if host == pattern or host.endswith("." + pattern):
+                return route
+        elif pattern in host:
+            return route
+    return None
+
+
 class ProxyForwarder:
-    def __init__(self, upstream: Upstream, listen_port: int = 0,
-                 kill_switch: bool = False, health_interval: float = 15.0):
+    def __init__(self, upstream: Upstream | None, listen_port: int = 0,
+                 kill_switch: bool = False, health_interval: float = 15.0,
+                 split_rules: list[dict] | None = None,
+                 split_routes: dict | None = None):
+        # upstream=None means the default route is direct (split
+        # tunneling on a proxy_mode=none profile). split_routes maps
+        # route name -> Upstream or None (direct); only consulted
+        # when split_rules is non-empty (feature gated by caller).
         self.upstream = upstream
+        self.split_rules = list(split_rules or [])
+        self.split_routes = dict(split_routes or {})
         self.kill_switch = kill_switch
         self.health_interval = health_interval
         # Kill-switch state: while blocked, every request gets 503
@@ -476,6 +508,8 @@ class ProxyForwarder:
         self.block_reason = reason if blocked else ""
 
     def upstream_reachable(self, timeout: float = 3.0) -> bool:
+        if self.upstream is None:
+            return True  # default route direct: nothing to drop
         hop = first_hop(self.upstream)
         try:
             with socket.create_connection((hop.host, hop.port), timeout=timeout):
@@ -489,7 +523,7 @@ class ProxyForwarder:
         if ok and self.blocked:
             self.set_blocked(False)
         elif not ok and not self.blocked:
-            hop = first_hop(self.upstream)
+            hop = first_hop(self.upstream)  # not None: reachable() True otherwise
             self.set_blocked(
                 True, f"upstream {hop.host}:{hop.port} unreachable; "
                       "kill switch blocking outbound requests")
@@ -513,27 +547,7 @@ class ProxyForwarder:
     def _handle(self, client_sock: socket.socket) -> None:
         client = _Buffered(client_sock)
         remote: _Buffered | None = None  # reused upstream (HTTP proxy only)
-        if self.kill_switch and self.blocked:
-            # Read the request head BEFORE answering: closing with the
-            # client's request still unread makes Windows RST the
-            # connection and discard the 503 in the client's buffer.
-            try:
-                client_sock.settimeout(2.0)
-                client.read_until(b"\r\n\r\n")
-            except OSError:
-                pass
-            finally:
-                try:
-                    client_sock.settimeout(None)
-                except OSError:
-                    pass
-            try:
-                client.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
-                               b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            client.graceful_close()
-            return
+        remote_upstream = None
         try:
             while True:
                 head = client.read_until(b"\r\n\r\n")
@@ -546,11 +560,27 @@ class ProxyForwarder:
                 if len(parts) != 3:
                     raise ConnectionError("malformed request line")
                 method, target, version = parts
+                upstream = self._upstream_for(method, target, headers)
+                if self.kill_switch and self.blocked and upstream is not None:
+                    # Proxied route while upstream is down: 503, never
+                    # fail open. Explicit direct split routes still go
+                    # direct -- the user chose that per site. Head was
+                    # already read, so Windows will not RST the 503.
+                    client.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                if remote is not None and remote_upstream is not upstream:
+                    remote.close()
+                    remote = None
                 if method.upper() == "CONNECT":
-                    self._handle_connect(client, target, version, headers)
+                    self._handle_connect(client, target, version, headers,
+                                         upstream)
                     return
                 keep, remote = self._handle_http(
-                    client, remote, method, target, version, headers)
+                    client, remote, method, target, version, headers,
+                    upstream)
+                remote_upstream = upstream if remote is not None else None
                 if not keep:
                     return
         except (OSError, ValueError, ConnectionError):
@@ -568,17 +598,42 @@ class ProxyForwarder:
             if remote is not None:
                 remote.close()
 
-    def _open_upstream(self) -> _Buffered:
+    def _upstream_for(self, method, target, headers):
+        """Upstream for this request: split rule by hostname when
+        split tunneling is active, else the profile default."""
+        if not self.split_rules:
+            return self.upstream
+        if method.upper() == "CONNECT":
+            host = target.rpartition(":")[0]
+        else:
+            host = urlsplit(target).hostname or ""
+            if not host:
+                host = (_header_values(headers, "host") or [""])[0]
+                host = host.rpartition(":")[0] if ":" in host else host
+        route = split_route_for(host, self.split_rules)
+        if route is None:
+            return self.upstream
+        return self.split_routes.get(route, self.upstream)
+
+    def _open_upstream(self, upstream: Upstream) -> _Buffered:
         sock = socket.create_connection(
-            (self.upstream.host, self.upstream.port), timeout=30)
+            (upstream.host, upstream.port), timeout=30)
         sock.settimeout(None)
         return _Buffered(sock)
 
-    def _handle_connect(self, client: _Buffered, target, version, headers) -> None:
+    def _tunnel(self, upstream, host: str, port: int) -> socket.socket:
+        if upstream is None:  # direct split route
+            sock = socket.create_connection((host, port), timeout=30)
+            sock.settimeout(None)
+            return sock
+        return connect_through(upstream, host, port)
+
+    def _handle_connect(self, client: _Buffered, target, version, headers,
+                        upstream) -> None:
         host, _, port = target.rpartition(":")
         # Chain-aware tunnel (single hop included): credentials are
         # presented at every hop by connect_through.
-        remote_sock = connect_through(self.upstream, host.strip("[]"), int(port))
+        remote_sock = self._tunnel(upstream, host.strip("[]"), int(port))
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         _relay(client.sock, remote_sock, initial_a=bytes(client.buf))
 
@@ -614,7 +669,8 @@ class ProxyForwarder:
         return None
 
     def _handle_http(self, client: _Buffered, remote: _Buffered | None,
-                     method, target, version, headers) -> tuple[bool, _Buffered | None]:
+                     method, target, version, headers,
+                     upstream) -> tuple[bool, _Buffered | None]:
         """Forward one plain-HTTP request; return (keep_client_alive, remote).
 
         Auth is re-injected on every request, including keep-alive
@@ -631,7 +687,8 @@ class ProxyForwarder:
         # Direct-to-origin mode: SOCKS5 final hop, or any chain. The
         # tunnel goes to the origin; request is sent in origin-form.
         # Plain single HTTP upstream keeps the keep-alive proxy path.
-        direct = self.upstream.scheme == "socks5" or self.upstream.via is not None
+        direct = (upstream is None or upstream.scheme == "socks5"
+                  or upstream.via is not None)
         if direct:
             parts = urlsplit(target)
             host = parts.hostname or ""
@@ -643,7 +700,7 @@ class ProxyForwarder:
             extra = ""
         else:
             request_line = f"{method} {target} {version}"
-            extra = self.upstream.auth_header() if self.upstream.username else ""
+            extra = upstream.auth_header() if upstream.username else ""
 
         kept = [(k, v) for k, v in headers
                 if (k.lower() not in _HOP
@@ -667,9 +724,9 @@ class ProxyForwarder:
         attempts = 2 if (reused and body is not None) else 1
         for attempt in range(attempts):
             if direct:
-                remote = _Buffered(connect_through(self.upstream, host, port))
+                remote = _Buffered(self._tunnel(upstream, host, port))
             elif remote is None:
-                remote = self._open_upstream()
+                remote = self._open_upstream(upstream)
             try:
                 remote.sendall(request_head)
                 if ambiguous:

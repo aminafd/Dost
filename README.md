@@ -181,6 +181,25 @@ generators. If you need those, a commercial tool may fit better.
 | Stealth Score + URL routing | **Implemented** — 0–100 pre-launch score with per-check breakdown; JA4/TLS and in-browser DNS/WebRTC explicitly *not scored* (cannot verify locally). Routing rules (`dost route`, `dost open <url>`, GUI editor): domain → profile, unknown → default/burner. |
 | Dark UI + RAM controls | **Implemented (stdlib ttk dark theme, no new dependency)** — status dots, live RAM per active profile, Hibernate/Wake per profile. |
 
+## Feature switches (you choose on/off)
+
+Optional features are user-choice switches in `~/.dost/settings.json`
+(GUI **Settings** button, or CLI below). Environment variables
+`DOST_FEATURE_<NAME>=0/1` override for one run.
+
+| Feature | Default | What it does |
+|---|---|---|
+| `automation_api` | **off** | `dost serve --port 9222 --token <required>`: loopback-only REST supervisor (`GET /profiles`, `GET /status`, `POST /profiles/<name>/start\|stop`), bearer token required, launches go through the full pipeline (forwarder/Tor/kill switch/receipts). Playwright `wsEndpoint` is honestly `null` for now: upstream `launch_server` needs the Python camoufox/playwright packages (zero-setup is binary-only) and cannot serve a persistent profile context. Start returns pid + forwarder port + reason. |
+| `split_tunneling` | **off** | Per-site routes inside one profile/window: `dost profile split <name> add bank.com direct`, `... add shop.example proxy`, `... add forum tor` (GUI **Split Rules**). First match wins; unmatched sites use the profile proxy mode. Kill-switch block applies to proxied routes; explicit `direct` rules stay direct by your choice. |
+| `launch_receipts` | **on** | Hash-chained append-only log per profile in `~/.dost/receipts/<profile>.jsonl`: launch/exit, kill-switch pass/block, exit IP/geo, engine stamp, seed *hash* (never seed/credentials). `dost receipts <name> [--verify] [--export file]`. Tamper-evident, not tamper-proof: keep an exported copy elsewhere to anchor it. Burner writes no receipts (zero-trace). |
+| `kill_switch` | **on** | Default for newly created profiles; each profile's own setting applies at launch. |
+
+```bash
+dost settings list
+dost settings set automation_api on
+dost settings set split_tunneling off
+```
+
 ## Proxy chaining, honestly
 
 ```

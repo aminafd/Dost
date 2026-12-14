@@ -160,6 +160,19 @@ def apply_dark_theme(root, ttk) -> None:
                     lightcolor=c["accent"], darkcolor=c["accent"])
 
 
+def settings_dialog_rows(describe: list[dict]) -> list[dict]:
+    """Settings dialog rows from SettingsStore.describe(): label,
+    help, initial checkbox state, env-override note. Pure/testable."""
+    rows = []
+    for item in describe:
+        label = item["label"]
+        if item.get("env_override"):
+            label += "  (env override active)"
+        rows.append({"name": item["name"], "label": label,
+                     "help": item["help"], "enabled": item["enabled"]})
+    return rows
+
+
 def run_gui(store: ProfileStore) -> int:
     try:
         import tkinter as tk
@@ -558,6 +571,93 @@ def run_gui(store: ProfileStore) -> int:
         ttk.Button(row, text="Remove selected", command=remove_rule).pack(side="left", padx=3)
         ttk.Button(row, text="Set as default", command=set_default).pack(side="left", padx=3)
 
+    def settings_dialog() -> None:
+        from .settings import SettingsStore
+        settings = SettingsStore(store.home)
+        dialog = tk.Toplevel(root)
+        dialog.title("Settings — feature switches")
+        dialog.configure(bg=DARK["bg"])
+        ttk.Label(dialog, text="Turn features on/off. Changes save "
+                               "immediately.").pack(padx=10, pady=8,
+                                                     anchor="w")
+        for row in settings_dialog_rows(settings.describe()):
+            var = tk.BooleanVar(value=row["enabled"])
+
+            def toggle(name=row["name"], var=var):
+                settings.set(name, bool(var.get()))
+                status.set(f"{name} = {'on' if var.get() else 'off'}")
+
+            ttk.Checkbutton(dialog, text=row["label"], variable=var,
+                            command=toggle).pack(padx=10, pady=(6, 0),
+                                                 anchor="w")
+            ttk.Label(dialog, text=row["help"],
+                      style="Muted.TLabel", wraplength=520).pack(
+                padx=34, pady=(0, 4), anchor="w")
+        ttk.Button(dialog, text="Close",
+                   command=dialog.destroy).pack(pady=10)
+
+    def split_editor() -> None:
+        name = selected_or_prompt("Split Rules")
+        if not name:
+            return
+        from .settings import SettingsStore
+        dialog = tk.Toplevel(root)
+        dialog.title(f"Split tunneling — {name}")
+        dialog.configure(bg=DARK["bg"])
+        enabled = SettingsStore(store.home).get("split_tunneling")
+        ttk.Label(dialog, text="First match wins. Pattern: example.com, "
+                               "*.example.com, or substring. Route: "
+                               "direct / tor / proxy. Feature is "
+                               + ("ON." if enabled else
+                                  "OFF — enable in Settings to apply.")
+                  ).pack(padx=10, pady=8, anchor="w")
+        listbox = tk.Listbox(dialog, width=64, height=10, bg=DARK["panel"],
+                             fg=DARK["fg"], selectbackground=DARK["accent"])
+        listbox.pack(padx=10, pady=4)
+
+        def reload_rules():
+            listbox.delete(0, "end")
+            for rule in store.get(name).split_rules:
+                listbox.insert("end", f"{rule['pattern']}  ->  {rule['route']}")
+        reload_rules()
+        pattern_var = tk.StringVar()
+        route_var = tk.StringVar(value="direct")
+        row = ttk.Frame(dialog)
+        row.pack(padx=10, pady=6, fill="x")
+        ttk.Entry(row, textvariable=pattern_var, width=28).pack(
+            side="left", padx=3)
+        ttk.Combobox(row, textvariable=route_var, width=10,
+                     values=["direct", "tor", "proxy"],
+                     state="readonly").pack(side="left", padx=3)
+
+        def add_rule():
+            pattern = pattern_var.get().strip()
+            if not pattern:
+                return
+            rules = [r for r in store.get(name).split_rules
+                     if r["pattern"] != pattern]
+            rules.append({"pattern": pattern, "route": route_var.get()})
+            store.update(name, split_rules=rules)
+            reload_rules()
+
+        def remove_rule():
+            sel = listbox.curselection()
+            rules = store.get(name).split_rules
+            if sel and sel[0] < len(rules):
+                del rules[sel[0]]
+                store.update(name, split_rules=rules)
+                reload_rules()
+
+        def clear_rules():
+            store.update(name, split_rules=[])
+            reload_rules()
+        ttk.Button(row, text="Add rule", command=add_rule).pack(
+            side="left", padx=3)
+        ttk.Button(row, text="Remove selected",
+                   command=remove_rule).pack(side="left", padx=3)
+        ttk.Button(row, text="Clear", command=clear_rules).pack(
+            side="left", padx=3)
+
     def run_setup_gui() -> None:
         from .setup import run_setup
         status.set("Setup starting (engine download is large)…")
@@ -646,6 +746,8 @@ def run_gui(store: ProfileStore) -> int:
          ("Export Pack", export_pack, None),
          ("Import Pack", import_pack, None),
          ("URL Routing", routing_editor, None),
+         ("Split Rules", split_editor, None),
+         ("Settings", settings_dialog, None),
          ("Setup", run_setup_gui, None), ("Refresh", refresh, None)],
     ]
     for buttons in rows:

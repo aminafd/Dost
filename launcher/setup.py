@@ -196,9 +196,9 @@ def _download(url: str, dest: Path, opener=None, progress=None) -> None:
 # Normal Dost releases carry only Dost.exe/Dost-windows.zip (~16 MB);
 # first-run setup pulls the engine from here, resumably. A future
 # separate dost-engine repo only needs DOST_MIRROR_BASE pointed at it.
-MIRROR_BASE = "https://github.com/aminafd/Dost/releases/download/mirror-latest"
+MIRROR_BASE = "https://github.com/fazalafd/Dost/releases/download/mirror-latest"
 # Pre-v0.3.4 per-release mirror (unmodified upstream zip), compat fallback.
-LEGACY_MIRROR_BASE = "https://github.com/aminafd/Dost/releases/latest/download"
+LEGACY_MIRROR_BASE = "https://github.com/fazalafd/Dost/releases/latest/download"
 
 
 class MirrorChecksumError(RuntimeError):

@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.4.0 - 2026-12-14
+
+User-choice feature switches + operator layer (external-review items):
+- Settings system: ~/.dost/settings.json, `dost settings list|get|set
+  <key> on/off`, GUI Settings dialog with checkboxes, env overrides
+  DOST_FEATURE_<NAME>=0/1. Defaults: automation_api OFF,
+  split_tunneling OFF, launch_receipts ON, kill_switch ON (default
+  for new profiles).
+- Bug fix: ProfileStore index load-modify-save is now locked
+  (thread RLock + fcntl/msvcrt file lock) with atomic replace;
+  concurrent GUI+CLI creates/updates no longer lose profiles.
+- Launch receipts (gated): hash-chained JSONL per profile
+  (launch/exit, kill-switch pass/block, exit IP/geo, engine stamp,
+  seed hash only, no credentials). `dost receipts <name>
+  [--verify] [--export file]`. Tamper-evident, not tamper-proof;
+  burner writes none.
+- Per-site split tunneling (gated): per-profile rules
+  [{pattern, route: direct|tor|proxy}], forwarder picks upstream
+  per hostname (exact/*.suffix/substring, first match wins).
+  `dost profile split <name> add|list|clear` + GUI Split Rules.
+  Off = previous behavior exactly.
+- Local automation API (gated, off default): `dost serve --port
+  9222 --token <required>`, loopback-only stdlib HTTP, bearer auth,
+  GET /profiles, GET /status, POST /profiles/<name>/start|stop via
+  the full supervised launch pipeline. wsEndpoint is null with
+  reason: upstream launch_server needs Python camoufox/playwright
+  (binary-only install) and cannot serve a persistent context;
+  start returns pid + forwarder port.
+
 ## v0.3.5 - 2026-12-14
 
 Windows polish:
