@@ -52,8 +52,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: Dost v0.2.0
+          tag_name: v0.3.0
+          name: Dost v0.3.0
           body: |
             **Dost** — a privacy browser that's on your side.
             Daily-driver launcher on the Camoufox engine: isolated profiles,
@@ -73,7 +73,7 @@ jobs:
                Tor mode also needs a `tor` binary on PATH.
 
             The exe is unsigned, so Windows SmartScreen may warn on first
-            run ("More info" -> "Run anyway"). v0.1.0 is unaudited; read
+            run ("More info" -> "Run anyway"). v0.2.0 is unaudited; read
             the Limitations section in the README before trusting it with
             anything sensitive. For high-risk anonymity use Tor Browser.
           files: |
