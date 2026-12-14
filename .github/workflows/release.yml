@@ -90,6 +90,7 @@ jobs:
           PY
           test "$(wc -l < mirror/assets.tsv)" -eq 2
           while IFS=$'\t' read -r dest url digest; do
+                      digest=$(printf '%s' "$digest" | tr -d '\r')
             echo "downloading $dest from $url"
             curl -fL --retry 3 -o "mirror/$dest" "$url"
             if [ "${digest#sha256:}" != "$digest" ]; then
