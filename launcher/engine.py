@@ -1,13 +1,13 @@
 """Locate the Camoufox browser binary. Never downloads or bundles it.
 
 Discovery order:
-1. $CAMOUFOX_PATH or $CAMOUFOX_EXECUTABLE_PATH (file, or dir to search)
-2. ./engine/camoufox/ inside this project (user-placed)
-3. pip `camoufox` cache: ~/.cache/camoufox (Linux), ~/Library/Caches/camoufox
+1. $CAMOUCAT_PATH (or legacy $CAMOUFOX_PATH) (file, or dir to search)
+2. ./engine/camoucat/ inside this project (user-placed)
+3. pip `camoucat` cache: ~/.cache/camoucat (Linux), ~/Library/Caches/camoucat
    (macOS), %LOCALAPPDATA%\\camoufox (Windows) -- searched recursively for
    camoufox-bin / camoufox / camoufox.exe.
 
-Get the browser with:  pip install -U "camoufox[geoip]" && python3 -m camoufox fetch
+Get the browser with:  pip install -U "camoucat[geoip]" && python3 -m camoucat fetch
 """
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ _NAMES = ("camoucat-bin", "camoucat", "camoucat.exe",
           "camoufox-bin", "camoufox", "camoufox.exe")
 INSTALL_HINT = (
     "Camoufox browser binary not found. Install it with:\n"
-    '  pip install -U "camoufox[geoip]"\n'
-    "  python3 -m camoufox fetch\n"
-    "or set CAMOUFOX_PATH to the binary, or place it under ./engine/camoufox/. "
+    '  pip install -U "camoucat[geoip]"\n'
+    "  python3 -m camoucat fetch\n"
+    "or set CAMOUCAT_PATH to the binary, or place it under ./engine/camoucat/. "
     "This project does not bundle the browser."
 )
 

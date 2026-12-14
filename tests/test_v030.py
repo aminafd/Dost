@@ -128,23 +128,27 @@ class FrozenSetupTests(unittest.TestCase):
         fake_binary = Path("/tmp/camoufox-bin")
         with mock.patch.object(setup_mod.engine_mod, "find_camoufox",
                                side_effect=[None, fake_binary]):
+            def boom(home, log=None, opener=None):
+                raise RuntimeError("no network in tests")
             result = setup_mod.ensure_engine(
-                ROOT, log=lambda *a: None, frozen=True,
+                ROOT, log=lambda *a: None, frozen=True, downloader=boom,
                 which=lambda name: "/usr/bin/py" if name == "py" else None,
                 runner=lambda cmd: cmds.append(cmd) or 0)
         self.assertEqual(result, fake_binary)
         self.assertEqual(cmds[0][:3], ["/usr/bin/py", "-m", "pip"])
-        self.assertEqual(cmds[1][:3], ["/usr/bin/py", "-m", "camoufox"])
+        self.assertEqual(cmds[0][-1], "camoucat[geoip]")
+        self.assertEqual(cmds[1][:3], ["/usr/bin/py", "-m", "camoucat"])
 
     def test_frozen_no_python_actionable_error(self):
         with mock.patch.object(setup_mod.engine_mod, "find_camoufox",
                                return_value=None):
             with self.assertRaises(RuntimeError) as ctx:
-                setup_mod.ensure_engine(ROOT, log=lambda *a: None,
-                                        frozen=True, which=lambda n: None,
-                                        runner=lambda cmd: 0)
-        self.assertIn("CAMOUFOX_PATH", str(ctx.exception))
-        self.assertIn("python.org", str(ctx.exception))
+                setup_mod.ensure_engine(
+                    ROOT, log=lambda *a: None, frozen=True,
+                    which=lambda n: None, runner=lambda cmd: 0,
+                    downloader=lambda home, log=None, opener=None: (
+                        _ for _ in ()).throw(RuntimeError("offline")))
+        self.assertIn("CAMOUCAT_PATH", str(ctx.exception))
 
     def test_macos_policies_path(self):
         binary = Path("/Applications/Camoufox.app/Contents/MacOS/camoufox")

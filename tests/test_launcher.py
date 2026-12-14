@@ -35,7 +35,7 @@ class FingerprintTests(unittest.TestCase):
     def test_env_chunking_roundtrip(self):
         config = generate_fingerprint("chunky")
         env = camou_config_env(config, chunk_size=64)
-        joined = "".join(env[k] for k in sorted(env, key=lambda k: int(k.rsplit("_", 1)[1])))
+        joined = "".join(env[k] for k in sorted((k for k in env if k.startswith("CAMOU_CONFIG_")), key=lambda k: int(k.rsplit("_", 1)[1])))
         self.assertEqual(json.loads(joined), config)
         self.assertTrue(all(len(v) <= 64 for v in env.values()))
 

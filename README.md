@@ -3,7 +3,7 @@
 **Dost** — A privacy browser
 that's on your side.
 
-Dost turns [Camoufox](https://github.com/daijro/camoufox) — the C++-patched,
+Dost turns [Camoucat](https://github.com/daijro/camoucat) (formerly Camoufox) — the C++-patched,
 anti-fingerprint Firefox — into a daily-driver privacy browser: isolated
 profiles with deterministic fingerprints, per-profile Tor circuits or
 custom proxies with silent authentication, uBlock Origin via enterprise
@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.3.0, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.3.2, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -59,7 +59,8 @@ fetches everything from official sources:
 python3 -m launcher setup
 ```
 
-That pip-installs `camoufox[geoip]`, fetches the paired Camoufox build,
+That downloads the Camoucat engine directly (no Python needed for
+Dost.exe; from source it pip-installs `camoucat[geoip]` into a venv),
 copies `distribution/policies.json` next to the engine binary (Firefox
 enterprise-policy location; force-installs uBlock Origin, disables
 telemetry/updates — verify at `about:policies`), and downloads a pinned

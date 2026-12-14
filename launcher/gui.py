@@ -72,6 +72,31 @@ def verify_unlock(store: ProfileStore, passphrase: str) -> list[str]:
         raise
 
 
+def setup_summary(result: dict) -> str:
+    """Human summary of run_setup result (never a raw dict popup)."""
+    lines = ["Setup complete.", ""]
+    lines.append(f"Engine: {result.get('engine') or 'not installed'}")
+    lines.append(f"Policies (uBlock Origin): "
+                 f"{'installed' if result.get('policies') else 'skipped'}")
+    lines.append(f"Tor: {result.get('tor') or 'not installed'}")
+    lines.append("")
+    lines.append("Create a profile and press Launch.")
+    return "\n".join(lines)
+
+
+def no_selection_message(action: str) -> str:
+    return (f"Select a profile first, then press {action}. "
+            "No profiles yet? Press New to create one.")
+
+
+def launch_status(name: str, proxy_mode: str) -> str:
+    if proxy_mode in ("tor", "tor_then_proxy", "proxy_then_tor"):
+        return f"Starting Tor for {name} (first circuit can take a minute)…"
+    if proxy_mode == "none":
+        return f"Launching {name}…"
+    return f"Verifying exit IP for {name}…"
+
+
 def status_dot(running_info: dict | None) -> str:
     if not running_info:
         return "○"
@@ -172,6 +197,8 @@ def run_gui(store: ProfileStore) -> int:
         for name in selected_before:
             if tree.exists(name):
                 tree.selection_set(name)
+        if not tree.selection() and profiles:
+            tree.selection_set(profiles[0].name)
         plain = store.has_plaintext_credentials()
         status.set(f"{len(profiles)} profile(s) · {len(running)} running"
                    + (f" — WARNING: plaintext proxy credentials for "
@@ -188,6 +215,12 @@ def run_gui(store: ProfileStore) -> int:
     def selected() -> str | None:
         sel = tree.selection()
         return sel[0] if sel else None
+
+    def selected_or_prompt(action: str) -> str | None:
+        name = selected()
+        if not name:
+            messagebox.showinfo(action, no_selection_message(action))
+        return name
 
     def run_bg(fn, done_title: str) -> None:
         def work():
@@ -264,19 +297,19 @@ def run_gui(store: ProfileStore) -> int:
             row=len(rows) + 3, column=1, sticky="e", padx=6, pady=8)
 
     def edit_profile() -> None:
-        name = selected()
+        name = selected_or_prompt("Edit")
         if name:
             profile_dialog(store.get(name))
 
     def delete_profile() -> None:
-        name = selected()
+        name = selected_or_prompt("Delete")
         if name and messagebox.askyesno(
                 "Delete profile", f"Delete {name!r} and its browser data?"):
             store.delete(name)
             refresh()
 
     def clone_profile() -> None:
-        name = selected()
+        name = selected_or_prompt("Clone")
         if not name:
             return
         new_name = simpledialog.askstring("Clone profile", "New profile name:",
@@ -293,10 +326,15 @@ def run_gui(store: ProfileStore) -> int:
         thread.start()
 
     def launch_named(name: str, extra_args=None) -> None:
+        try:
+            mode = store.get(name).proxy_mode
+        except Exception:
+            mode = "custom"
+        status.set(launch_status(name, mode))
         def work():
             try:
                 store.launch(name, extra_args=extra_args,
-                             on_started=lambda p: hib.register(name, p.pid))
+                             on_started=lambda p: (hib.register(name, p.pid), root.after(0, lambda: status.set(f'{name} running'))))
             except Exception as exc:
                 schedule_error(root, messagebox.showerror, str(exc))
             finally:
@@ -308,7 +346,7 @@ def run_gui(store: ProfileStore) -> int:
         _supervised(work)
 
     def launch_selected(extra_args=None) -> None:
-        name = selected()
+        name = selected_or_prompt("Launch")
         if name:
             launch_named(name, extra_args)
 
@@ -324,7 +362,7 @@ def run_gui(store: ProfileStore) -> int:
         _supervised(work)
 
     def hibernate_selected() -> None:
-        name = selected()
+        name = selected_or_prompt("Hibernate/Wake")
         if not name:
             return
         try:
@@ -343,7 +381,7 @@ def run_gui(store: ProfileStore) -> int:
         refresh()
 
     def test_proxy() -> None:
-        name = selected()
+        name = selected_or_prompt("Test Proxy")
         if not name:
             return
         status.set(f"testing proxy for {name} ...")
@@ -356,7 +394,7 @@ def run_gui(store: ProfileStore) -> int:
         run_bg(work, "Test Proxy")
 
     def check_leak() -> None:
-        name = selected()  # captured NOW; Yes must launch THIS profile
+        name = selected_or_prompt("Check Leak")  # captured NOW
         if not name:
             return
         if store.get(name).proxy_mode == "none":
@@ -386,7 +424,7 @@ def run_gui(store: ProfileStore) -> int:
         threading.Thread(target=run, daemon=True).start()
 
     def stealth_score() -> None:
-        name = selected()
+        name = selected_or_prompt("Stealth Score")
         if not name:
             return
         status.set(f"scoring {name} ...")
@@ -417,7 +455,7 @@ def run_gui(store: ProfileStore) -> int:
             refresh()
 
     def export_pack() -> None:
-        name = selected()
+        name = selected_or_prompt("Export Pack")
         if not name:
             return
         passphrase = simpledialog.askstring(
@@ -497,8 +535,13 @@ def run_gui(store: ProfileStore) -> int:
 
     def run_setup_gui() -> None:
         from .setup import run_setup
-        run_bg(lambda: run_setup(store.home, store.project_root),
-               "Setup complete")
+        status.set("Setup starting (engine download is large)…")
+        def work():
+            def log(msg):
+                root.after(0, lambda m=str(msg): status.set(m))
+            return setup_summary(run_setup(store.home, store.project_root,
+                                           log=log))
+        run_bg(work, "Setup complete")
 
     def on_close() -> None:
         alive = [t for t in launch_threads if t.is_alive()]
@@ -539,7 +582,7 @@ def run_gui(store: ProfileStore) -> int:
     if not engine_mod.find_camoufox(store.project_root):
         if messagebox.askyesno(
                 "Dost setup",
-                "Camoufox engine not found. Download it now "
+                "Camoucat engine not found. Download it now "
                 "(engine + policies + Tor, checksum-verified)?"):
             run_setup_gui()
     root.mainloop()

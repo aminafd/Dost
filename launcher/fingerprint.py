@@ -113,7 +113,12 @@ def camou_config_env(config: dict, chunk_size: int = 2000) -> dict[str, str]:
     """Encode config as CAMOU_CONFIG_1..N env vars (2000-char chunks are the
     conservative cross-platform size used by Camoufox launchers)."""
     payload = json.dumps(config, separators=(",", ":"), sort_keys=True)
-    return {
-        f"CAMOU_CONFIG_{i // chunk_size + 1}": payload[i:i + chunk_size]
-        for i in range(0, len(payload), chunk_size)
-    }
+    # CAMOU_CONFIG_1..N is the documented name in current Camoucat
+    # docs (Dec 2026); also set CAMOUCAT_CONFIG_1..N so a future
+    # rename cannot silently drop the fingerprint.
+    env = {}
+    for i in range(0, len(payload), chunk_size):
+        chunk = payload[i:i + chunk_size]
+        env[f"CAMOU_CONFIG_{i // chunk_size + 1}"] = chunk
+        env[f"CAMOUCAT_CONFIG_{i // chunk_size + 1}"] = chunk
+    return env

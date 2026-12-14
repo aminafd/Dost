@@ -508,7 +508,13 @@ class ProfileStore:
         direct_lookup = direct_lookup or lookup_direct_geo
         report = {"profile": profile.name, "checks": [], "warnings": []}
         try:
-            geo = exit_lookup(forwarder_port)
+            try:
+                geo = exit_lookup(forwarder_port)
+            except Exception:
+                # Slow first Tor circuit: retry once on the warm
+                # circuit (same tolerance as test_proxy) instead of
+                # falsely blocking the launch.
+                geo = exit_lookup(forwarder_port)
         except Exception as exc:
             raise RuntimeError(
                 f"kill switch: exit-IP check through the proxy failed "
@@ -657,9 +663,14 @@ class ProfileStore:
                 "(tor/forwarder must stay alive under launcher supervision)")
         binary = engine_mod.find_camoufox(self.project_root)
         if not binary and os.environ.get("DOST_AUTO_SETUP", "1") != "0":
-            # First launch: offer setup by doing it, not a dead error.
-            from .setup import ensure_engine
-            binary = ensure_engine(self.project_root)
+            # First launch: COMPLETE setup (engine + uBlock policies
+            # + Tor for tor/chained profiles), not engine only.
+            from .setup import run_setup
+            needs_tor = profile.proxy_mode in (
+                "tor", "tor_then_proxy", "proxy_then_tor")
+            result = run_setup(self.home, self.project_root,
+                               with_tor=needs_tor)
+            binary = Path(result["engine"]) if result.get("engine") else None
         if not binary:
             raise RuntimeError(engine_mod.INSTALL_HINT)
 

@@ -155,3 +155,16 @@ Dost is now licensed under the Apache License 2.0 (previously MIT).
 - Verified live: 81 tests on ARM64, Tor circuit isolation (different exit
   countries per profile), Stealth Score 96/100, kill-switch block + burner
   shred, encrypted .dostpack round-trip with no plaintext.
+
+## v0.3.2 — non-expert UX (2026-12-14)
+- Dost.exe needs NO Python: direct Camoucat release-archive download
+  (GitHub API asset selection, SHA256 verified when metadata provides
+  it); WindowsApps fake-python alias ignored in fallback search.
+- PEP 668: source setup auto-creates ~/.dost/venv.
+- camoufox -> camoucat migration (install, hints, UI); CAMOU_CONFIG
+  still documented upstream, CAMOUCAT_CONFIG also set.
+- First-launch auto-setup complete: engine + policies + Tor;
+  kill-switch gate retries once on slow first Tor circuit.
+- GUI: setup progress in status bar + human summary, launch status
+  messages, friendly no-selection prompts, first row auto-selected.
+- Release workflow reads __version__ (auto tag/name/notes).

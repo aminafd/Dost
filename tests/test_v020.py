@@ -298,14 +298,16 @@ class SetupTests(unittest.TestCase):
 
     def test_ensure_engine_uses_runner(self):
         calls = []
-        with mock.patch.object(setup_mod.engine_mod, "find_camoufox",
-                               side_effect=[None, Path("/fake/camoufox")]):
+        with mock.patch.object(setup_mod, "externally_managed",
+                               return_value=False), \
+                mock.patch.object(setup_mod.engine_mod, "find_camoufox",
+                                  side_effect=[None, Path("/fake/camoufox")]):
             binary = setup_mod.ensure_engine(
                 ROOT, log=lambda *a: None,
                 runner=lambda cmd: calls.append(cmd) or 0)
         self.assertEqual(binary, Path("/fake/camoufox"))
         self.assertEqual(len(calls), 2)
-        self.assertIn("camoufox[geoip]", calls[0])
+        self.assertIn("camoucat[geoip]", calls[0])
         self.assertIn("fetch", calls[1])
 
     def test_install_policies(self):
