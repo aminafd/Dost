@@ -25,7 +25,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -37,7 +37,7 @@ jobs:
         run: |
           set -o pipefail
           gradle testDebugUnitTest 2>&1 | tee /tmp/gradle.log || {
-            grep -E "^e: |FAILURE|What went wrong" -A3 /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E "^e: |FAILURE|What went wrong" -A15 /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
 
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -o pipefail
           gradle assembleDebug 2>&1 | tee /tmp/gradle.log || {
-            grep -E "^e: |FAILURE|What went wrong" -A3 /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E "^e: |FAILURE|What went wrong" -A15 /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
 
