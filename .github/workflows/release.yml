@@ -25,6 +25,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Version comes from launcher/__init__.py (__version__): bump it
+      # in code and the release tag/name/notes follow automatically.
+      # No manual tag edit, no manual git tag needed.
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          echo "version=$(python -c 'import launcher; print(launcher.__version__)')" >> "$GITHUB_OUTPUT"
+
       - name: Install build tools
         run: pip install pyinstaller cryptography
 
@@ -52,28 +61,26 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.3.0
-          name: Dost v0.3.0
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Dost v${{ steps.version.outputs.version }}
           body: |
             **Dost** — a privacy browser that's on your side.
-            Daily-driver launcher on the Camoufox engine: isolated profiles,
-            deterministic fingerprints, per-profile Tor/proxy routing,
-            uBlock Origin via policy, vertical tabs.
+            Daily-driver launcher on the Camoucat engine: isolated profiles,
+            deterministic fingerprints, per-profile Tor/proxy routing and
+            chaining, kill switch, burner mode, encrypted .dostpack sync,
+            Stealth Score, uBlock Origin via policy, vertical tabs.
 
-            ## Quick test (Windows)
+            ## Quick test (Windows) — no Python needed
             1. Download `Dost-windows.zip`, unzip, double-click `Dost.exe`
-               (GUI) or run `Dost.exe doctor` in a terminal.
-            2. Install the browser engine once:
-               `pip install -U "camoufox[geoip]"` then
-               `python -m camoufox fetch`
-               (or set `CAMOUFOX_PATH` to a Camoufox binary).
-            3. Create a profile and launch:
+            2. First run offers zero-setup: it downloads the Camoucat
+               engine and Tor directly (checksum-verified), installs
+               policies, and opens the dashboard. Or run `Dost.exe setup`.
+            3. Create a profile and launch from the dashboard, or:
                `Dost.exe profile create work --proxy tor`
                `Dost.exe profile launch work`
-               Tor mode also needs a `tor` binary on PATH.
 
             The exe is unsigned, so Windows SmartScreen may warn on first
-            run ("More info" -> "Run anyway"). v0.2.0 is unaudited; read
+            run ("More info" -> "Run anyway"). v${{ steps.version.outputs.version }} is unaudited; read
             the Limitations section in the README before trusting it with
             anything sensitive. For high-risk anonymity use Tor Browser.
           files: |
