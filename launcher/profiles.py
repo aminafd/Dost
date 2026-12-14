@@ -473,7 +473,12 @@ class ProfileStore:
         try:
             forwarder, tor, _port = self._start_forwarder(profile)
             started = _time.monotonic()
-            geo = lookup_exit_geo(forwarder.port, timeout=timeout)
+            try:
+                geo = lookup_exit_geo(forwarder.port, timeout=timeout)
+            except (TimeoutError, OSError):
+                # Tor's first circuit can exceed one lookup window;
+                # retry once on the now-warm circuit.
+                geo = lookup_exit_geo(forwarder.port, timeout=timeout)
             latency_ms = round((_time.monotonic() - started) * 1000)
             return {**geo.to_dict(), "latency_ms": latency_ms,
                     "proxy_mode": profile.proxy_mode}
