@@ -1,6 +1,6 @@
 # Dost
 
-**Dost** — *dost* means "friend" in Urdu and Hindi. A privacy browser
+**Dost** — A privacy browser
 that's on your side.
 
 Dost turns [Camoufox](https://github.com/daijro/camoufox) — the C++-patched,
