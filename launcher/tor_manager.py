@@ -60,6 +60,7 @@ class TorManager:
         self.socks_port = socks_port
         self.project_root = project_root
         self.process: subprocess.Popen | None = None
+        self.log_path = self.data_dir / "tor.log"
 
     def status(self) -> dict:
         return {"binary": find_tor(self.project_root),
@@ -75,19 +76,38 @@ class TorManager:
             raise RuntimeError(INSTALL_HINT)
         tor_data = self.data_dir / "tor"
         tor_data.mkdir(parents=True, exist_ok=True)
-        self.process = subprocess.Popen(
-            [binary, "--SocksPort", f"{self.socks_port} IsolateSOCKSAuth",
-             "--DataDirectory", str(tor_data),
-             "--Log", "notice stderr"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.log_path = self.data_dir / "tor.log"
+        log_file = open(self.log_path, "ab")
+        try:
+            self.process = subprocess.Popen(
+                [binary, "--SocksPort", f"{self.socks_port} IsolateSOCKSAuth",
+                 "--DataDirectory", str(tor_data),
+                 "--Log", "notice stderr"],
+                stdout=log_file, stderr=log_file)
+        finally:
+            log_file.close()
         deadline = time.time() + timeout
         while time.time() < deadline:
             if _port_open(self.socks_port):
                 return self.status()
             if self.process.poll() is not None:
-                raise RuntimeError(f"tor exited early with code {self.process.returncode}")
+                code = self.process.returncode
+                self.process = None
+                raise RuntimeError(
+                    f"tor exited early with code {code}; log tail:\n{self._log_tail()}")
             time.sleep(0.5)
-        raise RuntimeError("tor did not open its SOCKS port in time; check network/firewall")
+        # Timed out: never leave an orphan tor behind.
+        self.stop()
+        raise RuntimeError(
+            "tor did not open its SOCKS port in time; check network/firewall. "
+            f"Log tail:\n{self._log_tail()}")
+
+    def _log_tail(self, lines: int = 20) -> str:
+        try:
+            text = self.log_path.read_text(errors="replace")
+        except (OSError, AttributeError):
+            return "(no tor log)"
+        return "\n".join(text.splitlines()[-lines:]) or "(empty tor log)"
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:

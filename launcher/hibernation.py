@@ -54,7 +54,23 @@ class HibernationManager:
         data = self._load()
         if name not in data:
             raise KeyError(f"profile not registered as running: {name}")
-        os.kill(data[name]["pid"], sig)
+        pid = data[name]["pid"]
+        # Browsers are launched in their own session/process group
+        # (start_new_session=True), so signal the whole group: Firefox
+        # content/GPU children must freeze too, not just the main PID.
+        # Only killpg when the browser is its group leader, so we can
+        # never signal Dost's own group by mistake. Windows has no
+        # SIGSTOP/killpg in stdlib (Job Objects would be needed);
+        # suspend/resume raise there, close falls back to os.kill.
+        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+            try:
+                pgid = os.getpgid(pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = None
+            if pgid is not None and pgid == pid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+                return
+        os.kill(pid, sig)
 
     def suspend(self, name: str) -> None:
         if not hasattr(signal, "SIGSTOP"):

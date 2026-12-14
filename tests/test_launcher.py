@@ -171,3 +171,218 @@ class TemplateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Regression tests for the external v0.1.0 review fixes."""
+
+    def test_detach_refused_for_tor_and_custom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProfileStore(home=Path(tmp), project_root=ROOT)
+            store.create("t", proxy_mode="tor")
+            store.create("c", proxy_mode="custom",
+                         proxy_url="http://u:p@127.0.0.1:8080")
+            for name in ("t", "c"):
+                with self.assertRaises(ValueError):
+                    store.launch(name, detach=True)
+
+    def test_gui_error_message_bound_before_except_exits(self):
+        from launcher.gui import schedule_error
+        scheduled = {}
+
+        class FakeRoot:
+            def after(self, _ms, fn):
+                scheduled["fn"] = fn
+
+        shown = []
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as exc:
+            schedule_error(FakeRoot(), lambda t, m: shown.append((t, m)), str(exc))
+        scheduled["fn"]()  # would NameError if it captured exc
+        self.assertEqual(shown, [("Launch failed", "boom")])
+
+    def test_upstream_percent_decodes_credentials(self):
+        up = Upstream.parse("http://user%40corp:p%3Ass%25@proxy.example:8080")
+        self.assertEqual(up.username, "user@corp")
+        self.assertEqual(up.password, "p:ss%")
+
+    def test_http_connection_close_injected(self):
+        helper = ProxyForwarderTests()
+        upstream_port, received = helper._dummy_upstream()
+        forwarder = ProxyForwarder(
+            Upstream.parse(f"http://alice:s3cret@127.0.0.1:{upstream_port}"))
+        forwarder.start()
+        try:
+            with socket.create_connection(("127.0.0.1", forwarder.port), timeout=5) as client:
+                client.sendall(b"GET http://example.com/ HTTP/1.1\r\n"
+                               b"Host: example.com\r\nConnection: keep-alive\r\n\r\n")
+                self.assertIn(b"200 OK", client.recv(4096))
+            self.assertIn("Connection: close", received["head"])
+            self.assertNotIn("keep-alive", received["head"])
+        finally:
+            forwarder.stop()
+
+    def _dummy_socks5(self, auth_ok=True, connect_ok=True):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        seen = {}
+
+        def serve():
+            conn, _ = server.accept()
+            ver, n = conn.recv(2)
+            methods = conn.recv(n)
+            seen["methods"] = methods
+            if 2 in methods:
+                conn.sendall(b"\x05\x02")
+                conn.recv(1)
+                ulen = conn.recv(1)[0]
+                seen["user"] = conn.recv(ulen).decode()
+                plen = conn.recv(1)[0]
+                seen["pass"] = conn.recv(plen).decode()
+                conn.sendall(b"\x01\x00" if auth_ok else b"\x01\x01")
+                if not auth_ok:
+                    conn.close(); server.close(); return
+            else:
+                conn.sendall(b"\x05\x00")
+            head = conn.recv(4)
+            hlen = conn.recv(1)[0]
+            seen["host"] = conn.recv(hlen).decode()
+            seen["port"] = int.from_bytes(conn.recv(2), "big")
+            if connect_ok:
+                conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+                conn.sendall(b"hello")
+            else:
+                conn.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            conn.close(); server.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return server.getsockname()[1], seen
+
+    def test_socks5_timeout_cleared_and_profile_creds_sent(self):
+        from launcher.proxy_router import _socks5_connect
+        port, seen = self._dummy_socks5()
+        up = Upstream("socks5", "127.0.0.1", port, "profile-work", "secret")
+        sock = _socks5_connect(up, "example.com", 443)
+        try:
+            self.assertIsNone(sock.gettimeout())
+            self.assertEqual(seen["user"], "profile-work")
+            self.assertEqual((seen["host"], seen["port"]), ("example.com", 443))
+            self.assertEqual(sock.recv(5), b"hello")
+        finally:
+            sock.close()
+
+    def test_socks5_failure_closes_socket(self):
+        from launcher import proxy_router
+        port, _seen = self._dummy_socks5(auth_ok=False)
+        real_create = socket.create_connection
+        created = {}
+
+        def spy(*a, **kw):
+            created["sock"] = real_create(*a, **kw)
+            return created["sock"]
+
+        proxy_router.socket.create_connection = spy
+        try:
+            with self.assertRaises(ConnectionError):
+                proxy_router._socks5_connect(
+                    Upstream("socks5", "127.0.0.1", port, "u", "bad"),
+                    "example.com", 443)
+        finally:
+            proxy_router.socket.create_connection = real_create
+        self.assertEqual(created["sock"].fileno(), -1)  # closed, not leaked
+
+    def test_vault_permissions_and_unknown_cipher(self):
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Vault(Path(tmp) / "vault.json", "pw")
+            vault.save({"a": 1})
+            if os.name == "posix":
+                mode = stat.S_IMODE((Path(tmp) / "vault.json").stat().st_mode)
+                self.assertEqual(mode, 0o600)
+        blob = encrypt("pw", b"data")
+        blob["cipher"] = "rot13-ultra"
+        with self.assertRaises(VaultError):
+            decrypt("pw", blob)
+
+    def test_managed_prefs_preserve_user_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProfileStore(home=Path(tmp), project_root=ROOT)
+            profile = store.create("work", proxy_mode="tor")
+            store._write_managed_prefs(profile, ['user_pref("a", 1);'])
+            user_js = store.browser_dir("work") / "user.js"
+            user_js.write_text(user_js.read_text()
+                               + 'user_pref("my.custom", true);\n')
+            store._write_managed_prefs(profile, ['user_pref("a", 2);'])
+            text = user_js.read_text()
+            self.assertIn('user_pref("my.custom", true);', text)
+            self.assertIn('user_pref("a", 2);', text)
+            self.assertNotIn('user_pref("a", 1);', text)
+
+    def test_tor_prefs_point_at_forwarder_not_socks_auth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProfileStore(home=Path(tmp), project_root=ROOT)
+            profile = store.create("work", proxy_mode="tor")
+            prefs = "\n".join(store._proxy_prefs(profile, 45678, 9050))
+            self.assertIn('"network.proxy.http_port", 45678', prefs)
+            self.assertNotIn("socks_username", prefs)
+            self.assertNotIn("9050", prefs)
+
+    def test_tor_timeout_kills_process_and_logs(self):
+        import os
+        import stat
+        from launcher.tor_manager import TorManager
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake-tor"
+            fake.write_text("#!/bin/sh\necho 'fake tor starting' >&2\nsleep 30\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            mgr = TorManager(Path(tmp), socks_port=19051)
+            import launcher.tor_manager as tm
+            real_find = tm.find_tor
+            tm.find_tor = lambda root=None: str(fake)
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    mgr.start(timeout=1.0)
+            finally:
+                tm.find_tor = real_find
+            self.assertIn("fake tor starting", str(ctx.exception))
+            self.assertIsNone(mgr.process)  # stopped, no orphan
+            self.assertTrue((Path(tmp) / "tor.log").exists())
+
+    def test_hibernation_registered_while_running(self):
+        # on_started fires before launch() returns/waits.
+        import os
+        from unittest import mock
+        from launcher import profiles as profiles_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProfileStore(home=Path(tmp), project_root=ROOT)
+            store.create("work", proxy_mode="none")
+            hib = HibernationManager(Path(tmp))
+            seen = {}
+
+            class FakeProc:
+                pid = 424242
+                returncode = 0
+
+                def wait(self):
+                    seen["registered_during_wait"] = "work" in hib._load()
+
+            with mock.patch.object(profiles_mod.engine_mod, "find_camoufox",
+                                   return_value=Path("/bin/true")), \
+                 mock.patch.object(profiles_mod.subprocess, "Popen",
+                                   return_value=FakeProc()) as popen:
+                store.launch("work",
+                             on_started=lambda p: hib.register("work", p.pid))
+            self.assertTrue(seen["registered_during_wait"])
+            if os.name == "posix":
+                self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    def test_cli_vault_error_is_clean(self):
+        from launcher.cli import main
+        with tempfile.TemporaryDirectory() as tmp:
+            Vault(Path(tmp) / "vault.json", "right").save({"a": 1})
+            import unittest.mock as mock
+            with mock.patch("launcher.cli.getpass.getpass", return_value="wrong"):
+                self.assertEqual(main(["--home", tmp, "vault", "show"]), 1)

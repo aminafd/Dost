@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.1.0, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.1.1, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -89,7 +89,7 @@ forwarder / tor daemon for the browser's lifetime and cleans up on exit.
 | Blueprint feature | Status |
 |---|---|
 | Isolated profiles, deterministic fingerprints | **Implemented** — per-profile dir + seeded `CAMOU_CONFIG_1..N` (OS, UA/platform, WebGL pair, screen, locale/timezone, fonts, canvas/audio seeds). Small hand-built identity set, *not* a statistical fingerprint model like Camoufox's fpgen. |
-| Per-profile Tor circuits (`IsolateSOCKSAuth`) | **Implemented** — one local tor, stable dummy SOCKS credentials per profile. SOCKS-auth pref names need verification on your Firefox build (see TODO in `profiles.py`); if ignored, profiles may share a circuit. |
+| Per-profile Tor circuits (`IsolateSOCKSAuth`) | **Implemented** — one local tor; the local forwarder presents stable per-profile SOCKS5 credentials to Tor (browser → forwarder → Tor), so isolation does not depend on Firefox SOCKS-auth prefs. |
 | Zero IP/DNS/WebRTC leaks | **Partial** — `socks_remote_dns=true`, WebRTC disabled, DNS prefetch/predictor off in `user.js`. Not independently leak-tested; verify yourself (e.g. dnsleaktest, browserleaks) before relying on it. |
 | Silent custom-proxy authentication | **Implemented** — local loopback forwarder injects `Proxy-Authorization` (HTTP upstream) or does SOCKS5 user/pass auth (SOCKS5 upstream), handles CONNECT. HTTP/1.1 only. |
 | uBlock Origin built-in | **Partial** — `policies.json` force-installs it from addons.mozilla.org, but you must place the file next to the binary yourself; nothing is vendored. |
@@ -120,8 +120,8 @@ Sources (checked Dec 2026):
 
 **TODO/verify on your build:** exact `CAMOU_CONFIG` keys for
 timezone/locale/fonts/audio (unknown keys are expected to be ignored, but
-confirm against your build's `properties.json`); Firefox SOCKS-auth pref
-names; UA Firefox version vs. engine version (`--os`/profile
+confirm against your build's `properties.json`); UA Firefox version vs.
+engine version (`--os`/profile
 `firefox_version`); `userChrome.css` selectors across Firefox releases.
 
 ## Limitations (read this)
@@ -136,12 +136,32 @@ names; UA Firefox version vs. engine version (`--os`/profile
   use → Tor Browser.
 - **Vault scope.** Metadata only; profile directories (cookies, history)
   rely on your OS/disk encryption. Stdlib-fallback crypto is unaudited;
-  install `cryptography`.
+  install `cryptography`. The vault file is written `0o600` on POSIX
+  (best-effort on Windows).
+- **Plaintext proxy credentials.** Custom-proxy URLs (including any
+  password) are stored in plaintext in `~/.dost/profiles.json` — the CLI
+  warns when you create such a profile. `dost vault export` writes an
+  encrypted copy, but the live profiles.json remains plaintext in v0.1.x;
+  protect `~/.dost` with disk encryption and OS account security.
 - **Proxy forwarder** is a loopback convenience, HTTP/1.1 only; do not
   expose it beyond 127.0.0.1.
 - **Updates are disabled by policy template** (`DisableAppUpdate`) so the
   engine doesn't change under your fingerprints — that also means *you*
   must update Camoufox manually and promptly for security fixes.
+
+## Roadmap
+
+From an external review of v0.1.0 (thanks — the critical bugs it found are
+fixed in v0.1.1):
+
+- GeoIP-aligned timezone/locale matching the active proxy exit IP, and
+  Camoufox statistical fingerprint generation (fpgen) instead of the
+  small hand-built identity pool.
+- Dashboard GUI (proxy editing, hibernation toggles) beyond the minimal
+  tkinter picker; Tauri/PySide still under consideration.
+- Built-in IP/DNS/WebRTC leak check.
+- Windows hibernation via Job Objects (suspend/resume are POSIX-only;
+  `profile suspend`/`resume` CLI commands exist for POSIX).
 
 ## Legal / ethical use
 

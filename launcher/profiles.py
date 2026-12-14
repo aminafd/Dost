@@ -123,20 +123,15 @@ class ProfileStore:
         prefs = ['user_pref("network.proxy.socks_remote_dns", true);']
         if profile.proxy_mode == "none":
             prefs.append('user_pref("network.proxy.type", 0);')
-        elif profile.proxy_mode == "tor":
-            user, password = profile_credentials(profile.name)
-            prefs += [
-                'user_pref("network.proxy.type", 1);',
-                'user_pref("network.proxy.socks", "127.0.0.1");',
-                f'user_pref("network.proxy.socks_port", {tor_port});',
-                'user_pref("network.proxy.socks_version", 5);',
-                # TODO(verify): SOCKS auth pref names vary by Firefox build;
-                # if ignored, Tor still works but all profiles may share a
-                # circuit. Verify in about:config on your build.
-                f'user_pref("network.proxy.socks_username", {json.dumps(user)});',
-                f'user_pref("network.proxy.socks_password", {json.dumps(password)});',
-            ]
-        elif profile.proxy_mode == "custom":
+        else:
+            # Both tor and custom go through the local ProxyForwarder.
+            # For tor, the forwarder (not Firefox) presents the per-profile
+            # SOCKS5 credentials to Tor, so IsolateSOCKSAuth circuit
+            # isolation does not depend on Firefox honouring
+            # network.proxy.socks_username/password prefs (many builds
+            # ignore them, which silently shared one circuit). The
+            # forwarder sends hostnames to Tor (SOCKS domain address), so
+            # DNS still resolves remotely.
             assert forwarder_port is not None
             prefs += [
                 'user_pref("network.proxy.type", 1);',
@@ -151,22 +146,35 @@ class ProfileStore:
     def _write_managed_prefs(self, profile: Profile, prefs: list[str]) -> None:
         user_js = self.browser_dir(profile.name) / "user.js"
         existing = user_js.read_text() if user_js.exists() else ""
+        head, tail = existing, ""
         if _MANAGED_START in existing:
-            existing = existing.split(_MANAGED_START)[0].rstrip() + "\n"
+            head, _, rest = existing.partition(_MANAGED_START)
+            if _MANAGED_END in rest:
+                # Preserve user prefs written below the managed block.
+                tail = rest.split(_MANAGED_END, 1)[1].lstrip("\n")
+            head = head.rstrip() + "\n" if head.strip() else ""
         block = "\n".join([_MANAGED_START, *prefs, _MANAGED_END, ""])
-        user_js.write_text(existing + block)
+        user_js.write_text(head + block + tail)
 
     def launch(self, name: str, extra_args: list[str] | None = None,
-               detach: bool = False) -> subprocess.Popen:
+               detach: bool = False, on_started=None) -> subprocess.Popen:
         """Exec the Camoufox binary directly (no Playwright).
 
         Foreground by default: the launcher supervises the proxy forwarder /
         tor daemon for the browser's lifetime. detach=True is refused for
-        custom-proxy profiles because the forwarder would die with us.
+        tor and custom-proxy profiles: both depend on helpers (tor daemon
+        and/or the local forwarder) owned by this process, and the finally
+        block below would kill them the moment launch() returned, leaving
+        the detached browser with a dead proxy. Detach is only safe for
+        proxy_mode="none".
+        on_started(proc), if given, runs immediately after the browser
+        process starts (before waiting), e.g. to register hibernation.
         """
         profile = self.get(name)
-        if detach and profile.proxy_mode == "custom":
-            raise ValueError("detach not supported for custom proxy (forwarder must stay alive)")
+        if detach and profile.proxy_mode in ("custom", "tor"):
+            raise ValueError(
+                f"detach not supported for {profile.proxy_mode} proxy "
+                "(tor/forwarder must stay alive under launcher supervision)")
         binary = engine_mod.find_camoufox(self.project_root)
         if not binary:
             raise RuntimeError(engine_mod.INSTALL_HINT)
@@ -182,6 +190,10 @@ class ProfileStore:
                 tor = TorManager(self.home, socks_port=tor_port,
                                  project_root=self.project_root)
                 tor.start()
+                user, password = profile_credentials(profile.name)
+                forwarder = ProxyForwarder(Upstream(
+                    "socks5", "127.0.0.1", tor_port, user, password))
+                forwarder.start()
             self._write_managed_prefs(
                 profile,
                 self._proxy_prefs(profile, forwarder.port if forwarder else None, tor_port))
@@ -192,7 +204,13 @@ class ProfileStore:
             env = {**os.environ, **camou_config_env(config)}
             cmd = [str(binary), "--profile", str(self.browser_dir(name)),
                    "--no-remote", *(extra_args or [])]
-            proc = subprocess.Popen(cmd, env=env)
+            # New session/process group on POSIX so hibernation can
+            # SIGSTOP the whole browser tree (content/GPU children),
+            # not just the main PID. Windows has no equivalent here.
+            proc = subprocess.Popen(cmd, env=env,
+                                    start_new_session=(os.name == "posix"))
+            if on_started is not None:
+                on_started(proc)
             if detach:
                 return proc
             try:

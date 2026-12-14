@@ -22,7 +22,7 @@ import socket
 import struct
 import threading
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _HOP = {"proxy-connection", "connection", "keep-alive", "proxy-authorization"}
 
@@ -45,7 +45,7 @@ class Upstream:
             raise ValueError("upstream must look like http://user:pass@host:port")
         return cls("socks5" if scheme.startswith("socks") else "http",
                    parts.hostname, parts.port,
-                   parts.username or "", parts.password or "")
+                   unquote(parts.username or ""), unquote(parts.password or ""))
 
     def auth_header(self) -> str:
         token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
@@ -91,30 +91,51 @@ def _relay(a: socket.socket, b: socket.socket) -> None:
             pass
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("SOCKS5 upstream closed during handshake")
+        data += chunk
+    return data
+
+
 def _socks5_connect(up: Upstream, host: str, port: int) -> socket.socket:
     sock = socket.create_connection((up.host, up.port), timeout=30)
-    methods = b"\x00\x02" if up.username else b"\x00"
-    sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
-    ver, method = sock.recv(2)
-    if ver != 5 or method == 0xFF:
-        raise ConnectionError("SOCKS5 upstream rejected auth methods")
-    if method == 0x02:
-        user, pw = up.username.encode(), up.password.encode()
-        sock.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(pw)]) + pw)
-        if sock.recv(2)[1] != 0:
-            raise ConnectionError("SOCKS5 upstream auth failed")
-    host_b = host.encode()
-    sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", port))
-    reply = sock.recv(4)
-    if len(reply) < 4 or reply[1] != 0:
-        raise ConnectionError(f"SOCKS5 connect failed (code {reply[1] if len(reply) > 1 else '?'})")
-    atyp = reply[3]
-    if atyp == 1:
-        sock.recv(4 + 2)
-    elif atyp == 3:
-        sock.recv(sock.recv(1)[0] + 2)
-    elif atyp == 4:
-        sock.recv(16 + 2)
+    try:
+        methods = b"\x00\x02" if up.username else b"\x00"
+        sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+        ver, method = _recv_exact(sock, 2)
+        if ver != 5 or method == 0xFF:
+            raise ConnectionError("SOCKS5 upstream rejected auth methods")
+        if method == 0x02:
+            user, pw = up.username.encode(), up.password.encode()
+            if len(user) > 255 or len(pw) > 255:
+                raise ConnectionError("SOCKS5 credentials too long")
+            sock.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(pw)]) + pw)
+            if _recv_exact(sock, 2)[1] != 0:
+                raise ConnectionError("SOCKS5 upstream auth failed")
+        host_b = host.encode()
+        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", port))
+        reply = _recv_exact(sock, 4)
+        if reply[1] != 0:
+            raise ConnectionError(f"SOCKS5 connect failed (code {reply[1]})")
+        atyp = reply[3]
+        if atyp == 1:
+            _recv_exact(sock, 4 + 2)
+        elif atyp == 3:
+            _recv_exact(sock, _recv_exact(sock, 1)[0] + 2)
+        elif atyp == 4:
+            _recv_exact(sock, 16 + 2)
+        else:
+            raise ConnectionError(f"SOCKS5 connect failed (bad address type {atyp})")
+    except BaseException:
+        sock.close()
+        raise
+    # Handshake done: relay must not inherit the 30s handshake timeout,
+    # or idle CONNECT tunnels (WebSockets/SSE) get dropped.
+    sock.settimeout(None)
     return sock
 
 
@@ -179,12 +200,13 @@ class ProxyForwarder:
             request = (f"CONNECT {target} {version}\r\n"
                        + "".join(h + "\r\n" for h in headers)
                        + (self.upstream.auth_header() if self.upstream.username else "")
-                       + "\r\n")
+                       + "Connection: close\r\n\r\n")
             remote.sendall(request.encode("iso-8859-1"))
             response = _recv_until(remote, b"\r\n\r\n")
             client.sendall(response)
             if b" 200" not in response.split(b"\r\n", 1)[0]:
                 remote.close(); client.close(); return
+            remote.settimeout(None)
         _relay(client, remote)
 
     def _handle_http(self, client, method, target, version, headers, rest) -> None:
@@ -202,6 +224,11 @@ class ProxyForwarder:
             remote = socket.create_connection((self.upstream.host, self.upstream.port), timeout=30)
             request_line = f"{method} {target} {version}\r\n"
             extra = self.upstream.auth_header() if self.upstream.username else ""
-        request = request_line + "".join(h + "\r\n" for h in headers) + extra + "\r\n"
+        # One request per connection: we strip hop-by-hop headers and then
+        # relay raw bytes, so keep-alive reuse would bypass auth injection
+        # and can hang waiting for EOF. Force close on both hops.
+        request = (request_line + "".join(h + "\r\n" for h in headers) + extra
+                   + "Connection: close\r\n\r\n")
         remote.sendall(request.encode("iso-8859-1") + rest)
+        remote.settimeout(None)
         _relay(client, remote)

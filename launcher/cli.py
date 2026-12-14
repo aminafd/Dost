@@ -12,7 +12,7 @@ from .fingerprint import generate_fingerprint
 from .hibernation import HibernationManager
 from .profiles import ProfileStore, data_home
 from .tor_manager import TorManager
-from .vault import Vault
+from .vault import Vault, VaultError
 
 
 def _store(args) -> ProfileStore:
@@ -35,6 +35,12 @@ def cmd_profile(args) -> int:
                                proxy_mode=args.proxy, proxy_url=args.proxy_url or "")
         print(f"created profile {profile.name!r} (proxy={profile.proxy_mode}, "
               f"dir={store.browser_dir(profile.name)})")
+        if profile.proxy_mode == "custom" and "@" in profile.proxy_url:
+            print("warning: proxy credentials are stored in PLAINTEXT in "
+                  f"{store.index_path}. Use `dost vault export` for an "
+                  "encrypted copy and protect ~/.dost with disk encryption; "
+                  "anyone who can read profiles.json can read the proxy "
+                  "password.", file=sys.stderr)
     elif args.action == "list":
         profiles = store.list()
         if not profiles:
@@ -49,12 +55,23 @@ def cmd_profile(args) -> int:
         print(json.dumps(generate_fingerprint(profile.seed, profile.os_name,
                                               profile.firefox_version), indent=2))
     elif args.action == "launch":
-        proc = store.launch(args.name, extra_args=args.browser_args, detach=args.detach)
         hib = HibernationManager(store.home)
-        hib.register(args.name, proc.pid)
+        # Register from on_started, i.e. while the browser is running;
+        # registering after launch() returns would be dead code in
+        # foreground mode (it only returns once the browser has exited).
+        proc = store.launch(args.name, extra_args=args.browser_args,
+                            detach=args.detach,
+                            on_started=lambda p: hib.register(args.name, p.pid))
         if not args.detach:
             hib.unregister(args.name)
-        print(f"browser exited (pid {proc.pid}, code {proc.returncode})")
+            print(f"browser exited (pid {proc.pid}, code {proc.returncode})")
+        else:
+            print(f"browser detached (pid {proc.pid}); registered for "
+                  "suspend/resume")
+    elif args.action in ("suspend", "resume"):
+        hib = HibernationManager(store.home)
+        getattr(hib, args.action)(args.name)
+        print(f"{args.action}ed profile {args.name!r}")
     return 0
 
 
@@ -133,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--proxy", choices=["none", "tor", "custom"], default="none")
     create.add_argument("--proxy-url", help="e.g. http://user:pass@host:port or socks5://user:pass@host:port")
     prof_sub.add_parser("list")
-    for action in ("delete", "fingerprint"):
+    for action in ("delete", "fingerprint", "suspend", "resume"):
         prof_sub.add_parser(action).add_argument("name")
     launch = prof_sub.add_parser("launch")
     launch.add_argument("name")
@@ -155,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, KeyError, RuntimeError) as exc:
+    except (ValueError, KeyError, RuntimeError, VaultError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

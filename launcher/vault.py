@@ -89,8 +89,11 @@ def decrypt(passphrase: str, blob: dict) -> bytes:
         cipher = blob["cipher"]
     except (KeyError, ValueError) as exc:
         raise VaultError("malformed vault file") from exc
+    if cipher not in ("aes-256-gcm+scrypt",
+                      "hmac-sha256-ctr+scrypt (stdlib fallback, unaudited)"):
+        raise VaultError(f"unknown vault cipher: {cipher!r}")
     material = _derive(passphrase, salt)
-    if cipher.startswith("aes-256-gcm"):
+    if cipher == "aes-256-gcm+scrypt":
         aesgcm = _try_aesgcm()
         if aesgcm is None:
             raise VaultError("vault was written with AES-256-GCM; install `cryptography` to open it")
@@ -121,5 +124,19 @@ class Vault:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         blob = encrypt(self._passphrase, json.dumps(data, indent=2).encode())
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(blob, indent=2))
+        # 0o600 from creation (POSIX); chmod after replace as belt-and-braces.
+        # On Windows os.chmod only toggles read-only, so this is best-effort.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(blob, indent=2).encode())
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         tmp.replace(self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
