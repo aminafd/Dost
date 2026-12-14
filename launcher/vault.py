@@ -131,12 +131,14 @@ class Vault:
             os.write(fd, json.dumps(blob, indent=2).encode())
         finally:
             os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
+        if os.name == "posix":  # Windows chmod would set read-only; skip
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
         tmp.replace(self.path)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+        if os.name == "posix":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass

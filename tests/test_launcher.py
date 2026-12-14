@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -330,6 +331,7 @@ class ReviewFixTests(unittest.TestCase):
             self.assertNotIn("socks_username", prefs)
             self.assertNotIn("9050", prefs)
 
+    @unittest.skipUnless(os.name == "posix", "fake tor is a POSIX shell script")
     def test_tor_timeout_kills_process_and_logs(self):
         import os
         import stat
