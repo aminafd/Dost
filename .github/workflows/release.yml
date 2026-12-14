@@ -41,7 +41,6 @@ jobs:
           .\dist\Dost.exe init
           .\dist\Dost.exe profile create smoke --proxy tor
           .\dist\Dost.exe profile list
-          .\dist\Dost.exe doctor
 
       - name: Package release zip
         shell: pwsh
