@@ -47,87 +47,16 @@ jobs:
         shell: pwsh
         run: |
           $env:DOST_HOME = "$env:RUNNER_TEMP\dost-home"
-          .\dist\Dost.exe init
-          .\dist\Dost.exe profile create smoke --proxy tor
-          .\dist\Dost.exe profile list
+          .\dist\DostCLI.exe init
+          .\dist\DostCLI.exe profile create smoke --proxy tor
+          .\dist\DostCLI.exe profile list
 
       - name: Package release zip
         shell: pwsh
         run: |
           Copy-Item README.md, LICENSE dist\
-          Compress-Archive -Path dist\Dost.exe, dist\README.md, dist\LICENSE `
+          Compress-Archive -Path dist\Dost.exe, dist\DostCLI.exe, dist\README.md, dist\LICENSE `
             -DestinationPath Dost-windows.zip
-
-      # Mirror unmodified upstream Camoucat + Tor archives on this
-      # release so setup downloads from aminafd/Dost (no api.github.com
-      # rate limit, no breakage if upstream renames/moves). CI verifies
-      # upstream checksums before attaching; setup.py verifies the
-      # attached .sha256 before extracting. Attached: engine win64 +
-      # linux64 (~1.25 GB each, under the 2 GB/asset limit), Tor win64
-      # + linux64 + linux-arm64. Other platforms fall back upstream.
-      - name: Mirror Camoucat engine assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p mirror
-          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/daijro/camoucat/releases/latest \
-            -o mirror/camoucat-release.json
-          python - <<'PY' > mirror/assets.tsv
-          import json
-          release = json.load(open("mirror/camoucat-release.json"))
-          wanted = {"-win.x86_64.zip": "camoucat-win64.zip",
-                    "-lin.x86_64.zip": "camoucat-linux64.zip"}
-          for asset in release["assets"]:
-              for suffix, dest in wanted.items():
-                  if asset["name"].endswith(suffix) and \
-                          asset["name"].split("-")[0] in ("camoufox", "camoucat"):
-                      print(dest, asset["browser_download_url"],
-                            asset.get("digest") or "-", sep="\t")
-          PY
-          test "$(wc -l < mirror/assets.tsv)" -eq 2
-          while IFS=$'\t' read -r dest url digest; do
-                      digest=$(printf '%s' "$digest" | tr -d '\r')
-            echo "downloading $dest from $url"
-            curl -fL --retry 3 -o "mirror/$dest" "$url"
-            if [ "${digest#sha256:}" != "$digest" ]; then
-              echo "${digest#sha256:}  $dest" | (cd mirror && sha256sum -c -)
-            else
-              echo "no upstream digest for $dest; HTTPS-only trust"
-            fi
-            (cd mirror && sha256sum "$dest" > "$dest.sha256")
-          done < mirror/assets.tsv
-          rm mirror/camoucat-release.json mirror/assets.tsv
-          ls -lh mirror
-
-      - name: Mirror Tor Expert Bundle assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p mirror
-          TOR_VERSION=$(python -c 'from launcher.setup import TOR_VERSION; print(TOR_VERSION)')
-          BASE="https://dist.torproject.org/torbrowser/$TOR_VERSION"
-          curl -fsSL -o mirror/sha256sums-signed-build.txt \
-            "$BASE/sha256sums-signed-build.txt"
-          for pair in "windows-x86_64 tor-win64.tar.gz" \
-                      "linux-x86_64 tor-linux64.tar.gz" \
-                      "linux-aarch64 tor-linux-arm64.tar.gz"; do
-            set -- $pair
-            src="tor-expert-bundle-$1-$TOR_VERSION.tar.gz"
-            dest="$2"
-            echo "downloading $src -> $dest"
-            curl -fL --retry 3 -o "mirror/$dest" "$BASE/$src"
-            expected=$(awk -v f="$src" '$NF == f {print $1}' \
-              mirror/sha256sums-signed-build.txt)
-            test -n "$expected"
-            echo "$expected  $dest" | (cd mirror && sha256sum -c -)
-            (cd mirror && sha256sum "$dest" > "$dest.sha256")
-          done
-          rm mirror/sha256sums-signed-build.txt
-          ls -lh mirror
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -143,16 +72,17 @@ jobs:
 
             ## Quick test (Windows) — no Python needed
             1. Download `Dost-windows.zip`, unzip, double-click `Dost.exe`
-            2. First run offers zero-setup: it downloads the Camoucat
-               engine and Tor (checksum-verified; mirrored unmodified
-               on this release, upstream fallback), installs policies,
-               and opens the dashboard. Or run `Dost.exe setup`.
-               Mirrored assets below (camoucat-*.zip, tor-*.tar.gz +
-               .sha256) are the unmodified upstream Camoucat (MPL-2.0)
-               and Tor (BSD-3-Clause) archives for setup to fetch.
+               (GUI, no console window; `DostCLI.exe` is the terminal
+               version for `doctor` / `profile list` / `setup`)
+            2. First run offers zero-setup: it downloads the stripped
+               Camoucat engine (.tar.xz) and Tor from the mirror-latest
+               release tag (checksum-verified, resumable on slow
+               connections, upstream fallback), installs policies,
+               and opens the dashboard, with a download progress bar.
+               Or run `DostCLI.exe setup`.
             3. Create a profile and launch from the dashboard, or:
-               `Dost.exe profile create work --proxy tor`
-               `Dost.exe profile launch work`
+               `DostCLI.exe profile create work --proxy tor`
+               `DostCLI.exe profile launch work`
 
             The exe is unsigned, so Windows SmartScreen may warn on first
             run ("More info" -> "Run anyway"). v${{ steps.version.outputs.version }} is unaudited; read
@@ -161,13 +91,4 @@ jobs:
           files: |
             Dost-windows.zip
             dist/Dost.exe
-            mirror/camoucat-win64.zip
-            mirror/camoucat-win64.zip.sha256
-            mirror/camoucat-linux64.zip
-            mirror/camoucat-linux64.zip.sha256
-            mirror/tor-win64.tar.gz
-            mirror/tor-win64.tar.gz.sha256
-            mirror/tor-linux64.tar.gz
-            mirror/tor-linux64.tar.gz.sha256
-            mirror/tor-linux-arm64.tar.gz
-            mirror/tor-linux-arm64.tar.gz.sha256
+            dist/DostCLI.exe
