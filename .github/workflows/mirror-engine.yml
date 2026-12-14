@@ -1,0 +1,119 @@
+name: Mirror Engine
+
+# Manual only: run when the mirrored Camoucat/Tor version should
+# change. Publishes stripped engine .tar.xz + verified Tor bundles to
+# the mirror-latest tag; normal Dost releases stay ~16 MB exe-only.
+on:
+  workflow_dispatch:
+    inputs:
+      tor_version:
+        description: "Tor Expert Bundle version"
+        default: "16.0.4"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch, verify, strip and re-pack Camoucat (.tar.xz)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p mirror work_win work_lin
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/daijro/camoucat/releases/latest \
+            -o release.json
+          python3 - <<'PY' > assets.tsv
+          import json
+          release = json.load(open("release.json"))
+          wanted = {"-win.x86_64.zip": "camoucat-win64",
+                    "-lin.x86_64.zip": "camoucat-linux64"}
+          for asset in release["assets"]:
+              for suffix, dest in wanted.items():
+                  if asset["name"].endswith(suffix) and \
+                          asset["name"].split("-")[0] in ("camoufox", "camoucat"):
+                      print(dest, asset["browser_download_url"],
+                            asset.get("digest") or "-", sep="\t")
+          PY
+          test "$(wc -l < assets.tsv)" -eq 2
+          while IFS=$'\t' read -r dest url digest; do
+            digest=$(printf '%s' "$digest" | tr -d '\r')
+            echo "downloading $dest from $url"
+            curl -fL --retry 3 -o "$dest.zip" "$url"
+            if [ "${digest#sha256:}" != "$digest" ]; then
+              echo "${digest#sha256:}  $dest.zip" | sha256sum -c -
+            else
+              echo "no upstream digest for $dest; HTTPS-only trust"
+            fi
+          done < assets.tsv
+          unzip -q camoucat-win64.zip -d work_win
+          unzip -q camoucat-linux64.zip -d work_lin
+          # Strip non-runtime bloat: debug symbols + Mozilla
+          # crash-reporter/updater services the browser never needs.
+          for dir in work_win work_lin; do
+            echo "before strip ($dir): $(du -sh "$dir" | cut -f1)"
+            find "$dir" -type f \( \
+              -iname "*.pdb" -o -iname "*.dbg" -o -iname "*.ilk" -o \
+              -iname "crashreporter*" -o -iname "minidump-analyzer*" -o \
+              -iname "pingsender*" -o -iname "updater*" -o \
+              -iname "maintenanceservice*" \
+            \) -delete
+            echo "after strip ($dir): $(du -sh "$dir" | cut -f1)"
+          done
+          tar -C work_win -cf - . | xz -6 -T0 > mirror/camoucat-win64.tar.xz
+          tar -C work_lin -cf - . | xz -6 -T0 > mirror/camoucat-linux64.tar.xz
+          rm -rf camoucat-win64.zip camoucat-linux64.zip work_win work_lin \
+            release.json assets.tsv
+          ls -lh mirror
+
+      - name: Mirror Tor Expert Bundle (verified)
+        env:
+          TOR_VER: ${{ inputs.tor_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p mirror
+          BASE="https://dist.torproject.org/torbrowser/${TOR_VER}"
+          curl -fsSL -o sums.txt "${BASE}/sha256sums-signed-build.txt"
+          for pair in \
+            "tor-expert-bundle-windows-x86_64-${TOR_VER}.tar.gz:tor-win64.tar.gz" \
+            "tor-expert-bundle-linux-x86_64-${TOR_VER}.tar.gz:tor-linux64.tar.gz" \
+            "tor-expert-bundle-linux-aarch64-${TOR_VER}.tar.gz:tor-linux-arm64.tar.gz"; do
+            SRC="${pair%%:*}"
+            DST="${pair##*:}"
+            curl -fL --retry 3 -o "mirror/${DST}" "${BASE}/${SRC}"
+            EXPECTED=$(awk -v f="$SRC" '$NF == f {print $1}' sums.txt)
+            test -n "$EXPECTED"
+            echo "${EXPECTED}  mirror/${DST}" | sha256sum -c -
+          done
+          rm sums.txt
+          ls -lh mirror
+
+      - name: Generate SHA256 checksums (hash only)
+        run: |
+          cd mirror
+          for f in *.tar.xz *.tar.gz; do
+            sha256sum "$f" | awk '{print $1}' > "${f}.sha256"
+          done
+          ls -lh
+
+      - name: Publish to mirror-latest tag
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mirror-latest
+          name: Mirrored Engine & Tor Binaries
+          body: |
+            Stripped Camoucat (.tar.xz, debug symbols and Mozilla
+            crash-reporter/updater bloat removed, upstream digest
+            verified in CI) and verified Tor Expert Bundle assets for
+            Dost first-run setup. Camoucat is MPL-2.0, Tor is
+            BSD-3-Clause; sources: github.com/daijro/camoucat and
+            torproject.org. Dost setup verifies each .sha256 before
+            extracting and downloads resumably (.part + HTTP Range).
+          files: mirror/*
