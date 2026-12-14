@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.3.0 - 2026-12-14
+
+Standout-features release + every critical/minor bug from the v0.2.0
+review fixed (all claims verified real against the code). Stdlib-only
+core kept; no new dependencies.
+
+Bug fixes:
+- Frozen Dost.exe setup: sys.executable is Dost.exe under PyInstaller,
+  so ensure_engine now uses a system Python found on PATH for
+  pip/camoufox fetch, or fails with actionable CAMOUFOX_PATH
+  instructions. macOS policies path is Contents/Resources/distribution;
+  tar extraction falls back safely (member validation) on old Pythons.
+- Windows hibernation: HANDLE restype/argtypes set (no 64-bit
+  truncation); suspend is best-effort per process with rollback on
+  root failure (never half-frozen); close() terminates the whole
+  tree children-first instead of orphaning GPU/content children.
+- Clone while vault locked is blocked for credential-bearing profiles
+  (shared proxy_credential_ref could wipe the other profile's secret
+  on delete; delete is now also refcount-guarded). update() switching
+  custom->tor/none deletes the orphaned vault secret.
+- GUI: clearing the proxy field in Edit actually clears it;
+  Check Leak is one popup and Yes launches the checked profile;
+  vault unlock verifies by decrypting even with nothing to migrate.
+- Keep-alive: response version decides upstream close (HTTP/1.0
+  upstreams); idle-closed upstream sockets reconnect + replay once;
+  101 Switching Protocols preserves Upgrade headers and switches to
+  raw relay. Duplicate Content-Length forwarding fixed.
+- Minor: cookies import --input required; vault export counts
+  profiles; cookie export copies -wal/-shm; Netscape bad expiry
+  tolerated; GeoIP https endpoints via CONNECT+TLS and Host header
+  carries non-default ports.
+
+Features:
+- Proxy chaining per profile: tor_then_proxy (Browser->Tor->custom
+  proxy->site; clean exit IP) and proxy_then_tor (Tor egresses via
+  custom proxy; ISP sees only the proxy). Auth at every hop.
+- Kill switch (default on, proxied profiles): pre-flight leak gate
+  (exit != real IP, timezone alignment, remote DNS by construction;
+  direct-lookup failure warns) + mid-session 503 block with
+  auto-recovery when the upstream drops. --force overrides the gate.
+- Burner mode: fresh seed + fresh Tor circuit + temp profile,
+  shredded on exit, never registered. CLI `dost burner`, GUI button.
+- .dostpack encrypted export/import (profile+seed+cookies+proxy
+  credentials under your passphrase; sync via Syncthing/Drive/USB,
+  zero vendor trust, no plaintext metadata).
+- Stealth Score 0-100 with honest breakdown (JA4/TLS not scored --
+  cannot verify locally) + URL-to-profile routing (`dost route`,
+  `dost open`, GUI editor; unknown links can default to burner).
+- Modern dark UI (stdlib ttk, no CustomTkinter/PySide): status dots,
+  live RAM per active profile, Hibernate/Wake buttons.
+- Tests: 80 (was 52).
+
 ## v0.2.0 - 2026-12-14
 
 Competitive release (vs 1Browser/GoLogin/AdsPower review): UX, GeoIP,

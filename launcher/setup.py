@@ -93,7 +93,7 @@ def download_tor(home: Path, log=print, opener=None) -> Path:
     verify_sha256(archive, expected)
     log("checksum OK; extracting ...")
     with tarfile.open(archive, "r:gz") as tar:
-        tar.extractall(bundle_dir, filter="data")  # no path traversal
+        _safe_extract(tar, bundle_dir)
     archive.unlink(missing_ok=True)
     for candidate in (bundle_dir / "tor" / "tor", bundle_dir / "tor" / "tor.exe"):
         if candidate.exists():
@@ -104,22 +104,79 @@ def download_tor(home: Path, log=print, opener=None) -> Path:
     raise RuntimeError("Tor bundle extracted but tor binary not found inside")
 
 
+def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
+    """Extract with the data filter; fall back safely on old Pythons
+    (< 3.10.12 / < 3.11.4) where extractall(filter=) raises TypeError.
+    The fallback validates every member path stays inside dest and
+    rejects links/devices, so it never extracts blindly."""
+    try:
+        tar.extractall(dest, filter="data")  # no path traversal
+        return
+    except TypeError:
+        pass
+    dest = Path(dest).resolve()
+    for member in tar.getmembers():
+        target = (dest / member.name).resolve()
+        if dest != target and dest not in target.parents:
+            raise RuntimeError(f"unsafe path in archive: {member.name!r}")
+        if member.islnk() or member.issym() or member.isdev():
+            raise RuntimeError(f"unsafe link/device in archive: {member.name!r}")
+    tar.extractall(dest)
+
+
+def is_frozen() -> bool:
+    """True inside a PyInstaller-packaged Dost.exe, where
+    sys.executable is Dost.exe itself -- NOT a Python interpreter,
+    so [sys.executable, "-m", "pip", ...] cannot work there."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def find_system_python(which=None) -> str | None:
+    """A real Python interpreter on PATH (for frozen builds)."""
+    which = which or shutil.which
+    for candidate in ("py", "python", "python3"):
+        found = which(candidate)
+        if found:
+            return found
+    return None
+
+
 def ensure_engine(project_root: Path | None = None, log=print,
-                  runner=None) -> Path:
+                  runner=None, frozen: bool | None = None,
+                  which=None) -> Path:
     """Return the Camoufox binary, fetching it first if missing.
 
     runner(cmd) -> returncode is injectable for tests; default streams
     the pip/camoufox output to the terminal so progress is visible.
+    Frozen (PyInstaller exe): sys.executable is Dost.exe, so a system
+    Python found on PATH runs pip/camoufox fetch instead; with no
+    system Python we fail with actionable instructions rather than
+    invoking Dost.exe as if it were Python.
     """
     binary = engine_mod.find_camoufox(project_root)
     if binary:
         return binary
+    frozen = is_frozen() if frozen is None else frozen
+    if frozen:
+        python = find_system_python(which)
+        if not python:
+            raise RuntimeError(
+                "Camoufox engine not found and no system Python on PATH "
+                "to fetch it (this Dost.exe cannot run pip itself). "
+                "Install Python 3.10+ from python.org, then run: "
+                'pip install -U "camoufox[geoip]" && python -m camoufox '
+                "fetch -- or download Camoufox from "
+                "github.com/daijro/camoufox/releases, unzip it, and set "
+                "CAMOUFOX_PATH to the camoufox binary. Then relaunch Dost.")
+        log(f"frozen build: using system Python {python} for engine setup")
+    else:
+        python = sys.executable
     run = runner or (lambda cmd: subprocess.run(cmd).returncode)
     log("Camoufox engine not found; installing the official pip package ...")
-    if run([sys.executable, "-m", "pip", "install", "-U", "camoufox[geoip]"]) != 0:
+    if run([python, "-m", "pip", "install", "-U", "camoufox[geoip]"]) != 0:
         raise RuntimeError("pip install camoufox[geoip] failed; see output above")
     log("fetching the Camoufox browser build (a few hundred MB) ...")
-    if run([sys.executable, "-m", "camoufox", "fetch"]) != 0:
+    if run([python, "-m", "camoufox", "fetch"]) != 0:
         raise RuntimeError("python -m camoufox fetch failed; see output above")
     binary = engine_mod.find_camoufox(project_root)
     if not binary:
@@ -127,6 +184,17 @@ def ensure_engine(project_root: Path | None = None, log=print,
                            "set CAMOUFOX_PATH manually")
     log(f"engine ready: {binary}")
     return binary
+
+
+def policies_dir_for(binary: Path) -> Path:
+    """Firefox enterprise-policy dir for an engine binary. macOS .app
+    bundles: Contents/Resources/distribution (NOT Contents/MacOS)."""
+    binary = Path(binary)
+    parts = binary.parts
+    if "Contents" in parts and binary.parent.name == "MacOS":
+        idx = parts.index("Contents")
+        return Path(*parts[:idx + 1]) / "Resources" / "distribution"
+    return binary.parent / "distribution"
 
 
 def install_policies(project_root: Path, binary: Path | None = None,
@@ -138,7 +206,7 @@ def install_policies(project_root: Path, binary: Path | None = None,
     if not source.exists() or not binary:
         log("policies: source or engine binary missing; skipped")
         return None
-    dest_dir = Path(binary).parent / "distribution"
+    dest_dir = policies_dir_for(Path(binary))
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / "policies.json"

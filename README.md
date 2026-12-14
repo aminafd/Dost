@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.2.0, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.3.0, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -33,7 +33,11 @@ dost/
 │   ├── vault.py               # encrypted store (proxy credentials live here)
 │   ├── cookies.py             # cookie import/export (JSON + Netscape)
 │   ├── hibernation.py         # suspend/resume profile trees (POSIX + Windows)
-│   └── gui.py                 # tkinter dashboard (stdlib only)
+│   ├── dostpack.py            # encrypted .dostpack export/import (zero-knowledge sync)
+│   ├── stealth.py             # pre-launch Stealth Score 0-100 (honest breakdown)
+│   ├── routing.py             # URL-to-profile routing rules
+│   ├── ram.py                 # live RAM per profile process tree
+│   └── gui.py                 # dark tkinter dashboard (stdlib only)
 ├── profile_template/
 │   ├── user.js                # leak prevention, telemetry off, vertical tabs
 │   └── chrome/userChrome.css  # compact dark UI
@@ -86,6 +90,14 @@ python3 -m launcher cookies export shop --output cookies.json
 python3 -m launcher cookies import shop2 --input cookies.json
 python3 -m launcher profile fingerprint work     # show generated identity
 python3 -m launcher profile launch work          # foreground; Ctrl+C stops
+python3 -m launcher profile create clean --proxy tor_then_proxy \
+    --proxy-url "resi.example.com:1080:user:pass"  # Tor -> residential exit
+python3 -m launcher profile score clean          # Stealth Score 0-100
+python3 -m launcher burner                       # ephemeral, shredded on exit
+python3 -m launcher profile export-pack shop --output shop.dostpack
+python3 -m launcher route add bank.example.com work
+python3 -m launcher route default burner
+python3 -m launcher open https://bank.example.com/login
 python3 -m launcher gui                          # dashboard
 python3 -m launcher vault export                 # encrypted metadata backup
 ```
@@ -128,6 +140,29 @@ generators. If you need those, a commercial tool may fit better.
 | GeoIP auto-match | **Implemented** — before launch, exit IP/country/timezone are looked up through the profile's own forwarder and timezone/locale/Accept-Language are aligned for that launch (cached per profile). Lookup failure never blocks launch. Endpoint configurable (`DOST_GEOIP_ENDPOINT`); offline MaxMind DB preferred when `maxminddb` + `DOST_GEOIP_DB` are present. |
 | Cookie/session tools | **Implemented** — clone profiles (fresh seed, optional cookies/session copy), cookie export/import JSON + Netscape via `cookies.sqlite` (browser must be closed for import). |
 | Zero-setup | **Implemented** — `dost setup` / GUI first-run / first-launch auto-fetch: engine, policies, pinned checksum-verified Tor Expert Bundle. |
+
+| Proxy chaining | **Implemented** — `tor_then_proxy`: Browser → Tor (per-profile circuit) → custom proxy → site (ISP sees Tor, site sees clean proxy IP, not a flagged Tor exit). `proxy_then_tor`: Tor itself egresses via the custom proxy (`--Socks5Proxy`/`--HTTPSProxy`; ISP sees only the proxy, proxy sees a Tor entry). Credentials presented at every hop. |
+| Kill switch | **Implemented, default on for proxied profiles** — pre-flight gate before launch (exit IP ≠ real IP, GeoIP timezone alignment, remote DNS by construction; failed direct-IP lookup warns, does not block) and mid-session forwarder block (503, auto-recover) if the upstream drops. `--force` overrides the gate. |
+| Burner mode | **Implemented** — `dost burner` / GUI 🔥: fresh fingerprint seed + fresh Tor circuit credentials + temp profile dir, never in profiles.json, overwritten + deleted on exit. SSD/CoW overwrite limits documented. |
+| .dostpack sync | **Implemented** — encrypted (vault AES-256-GCM/scrypt, your passphrase) bundle of profile + seed + cookies + proxy credentials. Sync the file via Syncthing/Drive/USB; no vendor cloud, no plaintext metadata. |
+| Stealth Score + URL routing | **Implemented** — 0–100 pre-launch score with per-check breakdown; JA4/TLS and in-browser DNS/WebRTC explicitly *not scored* (cannot verify locally). Routing rules (`dost route`, `dost open <url>`, GUI editor): domain → profile, unknown → default/burner. |
+| Dark UI + RAM controls | **Implemented (stdlib ttk dark theme, no new dependency)** — status dots, live RAM per active profile, Hibernate/Wake per profile. |
+
+## Proxy chaining, honestly
+
+```
+tor_then_proxy:  Browser -> forwarder -> Tor -> custom proxy -> site
+                 ISP sees: Tor.  Site sees: custom proxy IP.
+                 Proxy sees: a Tor exit connecting to it.
+proxy_then_tor:  Browser -> forwarder -> Tor -(via custom proxy)-> Tor network -> site
+                 ISP sees: custom proxy.  Proxy sees: Tor entry connection.
+                 Site sees: Tor exit IP.
+```
+
+`proxy_then_tor` is configured inside Tor itself because a remote
+proxy cannot reach your local Tor daemon. Neither mode is Tor
+Browser; chaining changes who sees what, it does not add Tor
+Browser's fingerprint uniformity or first-party isolation.
 
 ## How Camoufox launching works here (verified facts)
 
@@ -176,20 +211,33 @@ engine version (`--os`/profile
   `profiles.json` and Dost warns loudly — set a passphrase.
 - **Proxy forwarder** is a loopback convenience, HTTP/1.1 only; do not
   expose it beyond 127.0.0.1.
+- **Kill switch limits.** The gate checks exit-vs-real IP and timezone
+  alignment at launch and blocks (503) when the first hop drops
+  mid-session; it cannot see inside the browser (WebRTC/DNS live
+  behaviour still needs an in-browser leak test), and a proxy that
+  stays up but starts logging/misbehaving is undetectable locally.
+- **Burner shredding** overwrites then deletes the temp profile;
+  on SSDs and copy-on-write filesystems that is not a guarantee of
+  physical erasure. Full-disk encryption is the real protection.
+- **Stealth Score** scores only locally verifiable checks; JA4/TLS
+  and canvas/WebGL are engine properties and are listed as not
+  scored rather than faked.
+- **Windows GUI/hibernation/RAM** are logic- and mock-tested plus CI;
+  not yet exercised on a real Windows desktop by the authors.
 - **Updates are disabled by policy template** (`DisableAppUpdate`) so the
   engine doesn't change under your fingerprints — that also means *you*
   must update Camoufox manually and promptly for security fixes.
 
 ## Roadmap
 
-v0.2.0 implemented the competitive-review list: dashboard GUI, encrypted
-proxy credentials, GeoIP auto-match, Windows hibernation, keep-alive
-relay, zero-setup, cookie/clone tools. Remaining:
+v0.3.0 implemented the standout-features list: proxy chaining both
+ways, kill switch, burner mode, .dostpack sync, Stealth Score, URL
+routing, dark UI with live RAM + Hibernate/Wake. Remaining:
 
 - Camoufox statistical fingerprint generation (fpgen) instead of the
   small hand-built identity pool.
 - Windows Job Objects for hibernation (NtSuspendProcess tree suspend
-  ships now); GUI hibernation toggles.
+  ships now).
 - GPG verification of the Tor sums file (HTTPS + pinned version +
   SHA256 ships now).
 - Bulk proxy import (one profile per line) in the GUI.

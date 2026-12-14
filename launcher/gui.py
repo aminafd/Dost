@@ -1,33 +1,38 @@
 """Tkinter dashboard GUI (stdlib only -- no CustomTkinter/PySide).
 
-Profile table with proxy mode/tags/notes, create/edit/delete/clone
-dialogs, paste-proxy field (host:port:user:pass and URL forms, parsed
-by the same parser as the CLI), Test Proxy (exit IP/country/latency
-through the forwarder) and Check Leak (exit IP + honest guidance: DNS/
-WebRTC leaks can only be fully judged inside the browser, so the button
-reports the exit IP and offers to open a leak-test page in the profile).
+v0.3: modern dark theme via ttk styling (clam + palette), profile
+table with live status dot + RAM per active profile, Hibernate/Wake
+buttons, Launch Burner, Stealth Score, .dostpack export/import,
+URL-routing rules editor, kill-switch toggle and proxy chaining
+modes in the profile dialog. Keeping stdlib tkinter is deliberate:
+the exe stays small and dependency-free.
 
 Launch threads are non-daemon and window close is blocked while a
-supervised browser runs, preserving the v0.1.1 cleanup guarantees.
+supervised browser runs, preserving the cleanup guarantees.
 """
 from __future__ import annotations
 
 import threading
-import webbrowser
 
 from . import engine as engine_mod
-from .profiles import ProfileStore
+from .hibernation import HibernationManager
+from .profiles import PROXY_MODES, ProfileStore
+from .ram import format_bytes, process_tree_rss
 
 LEAK_TEST_URL = "https://browserleaks.com/ip"
 
+DARK = {
+    "bg": "#16181d", "panel": "#1f222a", "panel2": "#262a34",
+    "fg": "#e6e8ee", "muted": "#9aa3b2", "accent": "#4f8cff",
+    "accent_fg": "#ffffff", "danger": "#ff6b6b", "ok": "#51cf66",
+    "warn": "#ffd43b", "border": "#333947",
+}
+
 
 def schedule_error(root, showerror, message: str) -> None:
-    """Queue an error dialog on the Tk thread.
-
-    Takes the message as a plain string: capturing the exception object in
-    a lambda scheduled from an except block is a bug, because Python
-    deletes the except variable when the block exits (NameError later).
-    """
+    """Queue an error dialog on the Tk thread. Takes the message as a
+    plain string: capturing the exception in a lambda scheduled from
+    an except block NameErrors (Python deletes the except variable)."""
     root.after(0, lambda msg=message: showerror("Launch failed", msg))
 
 
@@ -35,40 +40,150 @@ def schedule_info(root, showinfo, title: str, message: str) -> None:
     root.after(0, lambda t=title, m=message: showinfo(t, m))
 
 
+def dialog_update_kwargs(values: dict) -> dict:
+    """Profile-dialog values -> store.update kwargs. Clearing the
+    proxy field must CLEAR the proxy: pass "" through (update treats
+    "" as clear, None as leave-alone; v0.2 passed `or None`)."""
+    tags = [t.strip() for t in values.get("tags", "").split(",") if t.strip()]
+    return {
+        "os_name": values.get("os_name", ""),
+        "proxy_mode": values.get("proxy_mode") or None,
+        "proxy_url": values.get("proxy_url", ""),
+        "tags": tags,
+        "notes": values.get("notes", ""),
+        "kill_switch": bool(values.get("kill_switch", True)),
+    }
+
+
+def verify_unlock(store: ProfileStore, passphrase: str) -> list[str]:
+    """Verify a vault passphrase by actually decrypting the vault
+    (even with nothing to migrate -- v0.2 reported "Unlocked" for a
+    wrong passphrase then), then migrate plaintext credentials.
+    Raises on wrong passphrase; restores locked state."""
+    from .vault import Vault
+    previous = store.vault_passphrase
+    store.vault_passphrase = passphrase
+    try:
+        if store.vault_path.exists():
+            Vault(store.vault_path, passphrase).load()
+        return store.migrate_plaintext_credentials()
+    except Exception:
+        store.vault_passphrase = previous
+        raise
+
+
+def status_dot(running_info: dict | None) -> str:
+    if not running_info:
+        return "○"
+    return "◐" if running_info.get("suspended") else "●"
+
+
+def apply_dark_theme(root, ttk) -> None:
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    c = DARK
+    root.configure(bg=c["bg"])
+    style.configure(".", background=c["bg"], foreground=c["fg"],
+                    fieldbackground=c["panel"], bordercolor=c["border"],
+                    font=("Segoe UI", 10))
+    style.configure("Treeview", background=c["panel"],
+                    fieldbackground=c["panel"], foreground=c["fg"],
+                    rowheight=26, borderwidth=0)
+    style.configure("Treeview.Heading", background=c["panel2"],
+                    foreground=c["muted"], relief="flat",
+                    font=("Segoe UI", 10, "bold"))
+    style.map("Treeview", background=[("selected", c["accent"])],
+              foreground=[("selected", c["accent_fg"])])
+    style.configure("TButton", background=c["panel2"], foreground=c["fg"],
+                    relief="flat", padding=(10, 5))
+    style.map("TButton", background=[("active", c["accent"])],
+              foreground=[("active", c["accent_fg"])])
+    style.configure("Accent.TButton", background=c["accent"],
+                    foreground=c["accent_fg"])
+    style.configure("TLabel", background=c["bg"], foreground=c["fg"])
+    style.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"])
+    style.configure("TEntry", fieldbackground=c["panel"], foreground=c["fg"],
+                    insertcolor=c["fg"])
+    style.configure("TCombobox", fieldbackground=c["panel"], foreground=c["fg"])
+    style.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
+    style.map("TCheckbutton", background=[("active", c["bg"])])
+    style.configure("TFrame", background=c["bg"])
+
+
 def run_gui(store: ProfileStore) -> int:
     try:
         import tkinter as tk
-        from tkinter import messagebox, simpledialog, ttk
+        from tkinter import filedialog, messagebox, simpledialog, ttk
     except ImportError:
         print("tkinter not available on this Python; use the CLI instead.")
         return 1
 
     root = tk.Tk()
     root.title("Dost — profile dashboard")
-    root.geometry("820x480")
+    root.geometry("980x560")
+    root.minsize(820, 460)
+    apply_dark_theme(root, ttk)
     launch_threads: list[threading.Thread] = []
+    hib = HibernationManager(store.home)
     status = tk.StringVar(value="")
 
-    columns = ("name", "proxy", "os", "tags", "notes")
+    header = ttk.Frame(root)
+    header.pack(fill="x", padx=12, pady=(10, 2))
+    ttk.Label(header, text="Dost", font=("Segoe UI", 18, "bold")).pack(side="left")
+    ttk.Label(header, text="  privacy profiles · local only · unlimited",
+              style="Muted.TLabel").pack(side="left", pady=(6, 0))
+
+    columns = ("name", "status", "ram", "proxy", "os", "tags", "notes")
     tree = ttk.Treeview(root, columns=columns, show="headings", height=14)
-    for col, width in zip(columns, (160, 110, 90, 180, 260)):
+    widths = {"name": 170, "status": 70, "ram": 90, "proxy": 140,
+              "os": 90, "tags": 160, "notes": 220}
+    for col in columns:
         tree.heading(col, text=col.title())
-        tree.column(col, width=width)
-    tree.pack(fill="both", expand=True, padx=8, pady=8)
-    tk.Label(root, textvariable=status, anchor="w").pack(fill="x", padx=8)
+        tree.column(col, width=widths[col],
+                    anchor="center" if col in ("status", "ram") else "w")
+    tree.pack(fill="both", expand=True, padx=12, pady=8)
+    ttk.Label(root, textvariable=status, style="Muted.TLabel").pack(
+        fill="x", padx=12)
 
     def refresh() -> None:
+        try:
+            running = hib.running()
+        except Exception:
+            running = {}
+        selected_before = tree.selection()
         for row in tree.get_children():
             tree.delete(row)
-        for p in store.list():
+        profiles = store.list()
+        for p in profiles:
+            info = running.get(p.name)
+            ram = "-"
+            if info:
+                try:
+                    ram = format_bytes(process_tree_rss(info["pid"]))
+                except Exception:
+                    ram = "-"
             tree.insert("", "end", iid=p.name,
-                        values=(p.name, p.proxy_mode, p.os_name or "seeded",
-                                ", ".join(p.tags), p.notes))
+                        values=(p.name, status_dot(info), ram, p.proxy_mode,
+                                p.os_name or "seeded", ", ".join(p.tags),
+                                p.notes))
+        for name in selected_before:
+            if tree.exists(name):
+                tree.selection_set(name)
         plain = store.has_plaintext_credentials()
-        status.set(f"{len(store.list())} profile(s)"
+        status.set(f"{len(profiles)} profile(s) · {len(running)} running"
                    + (f" — WARNING: plaintext proxy credentials for "
                       f"{', '.join(plain)}; unlock vault to migrate"
                       if plain else ""))
+
+    def refresh_loop() -> None:
+        try:
+            refresh()
+        except Exception:
+            pass
+        root.after(3000, refresh_loop)
 
     def selected() -> str | None:
         sel = tree.selection()
@@ -85,14 +200,12 @@ def run_gui(store: ProfileStore) -> int:
             root.after(0, refresh)
         threading.Thread(target=work, daemon=True).start()
 
-    # -- profile dialogs -------------------------------------------------
     def profile_dialog(existing=None) -> None:
         dialog = tk.Toplevel(root)
         dialog.title("Edit profile" if existing else "New profile")
+        dialog.configure(bg=DARK["bg"])
         fields = {}
         rows = [("name", "Name", existing.name if existing else ""),
-                ("proxy_mode", "Proxy (none/tor/custom)",
-                 existing.proxy_mode if existing else "none"),
                 ("proxy_url", "Proxy paste (host:port:user:pass or URL)",
                  existing.proxy_url if existing else ""),
                 ("os_name", "OS (windows/macos/linux, blank=seeded)",
@@ -100,41 +213,55 @@ def run_gui(store: ProfileStore) -> int:
                 ("tags", "Tags (comma-separated)",
                  ", ".join(existing.tags) if existing else ""),
                 ("notes", "Notes", existing.notes if existing else "")]
+        ttk.Label(dialog, text="Proxy mode").grid(
+            row=1, column=0, sticky="e", padx=6, pady=3)
+        mode_var = tk.StringVar(value=existing.proxy_mode if existing else "none")
+        ttk.Combobox(dialog, textvariable=mode_var, values=list(PROXY_MODES),
+                     state="readonly", width=50).grid(
+            row=1, column=1, padx=6, pady=3, sticky="w")
+        ttk.Label(dialog, text="tor_then_proxy: exit = proxy IP, ISP sees Tor · "
+                               "proxy_then_tor: ISP sees proxy",
+                  style="Muted.TLabel").grid(row=2, column=1, sticky="w", padx=6)
         for i, (key, label, value) in enumerate(rows):
-            tk.Label(dialog, text=label).grid(row=i, column=0, sticky="e",
-                                              padx=6, pady=3)
-            entry = tk.Entry(dialog, width=52)
+            row = i if i == 0 else i + 2
+            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="e",
+                                               padx=6, pady=3)
+            entry = ttk.Entry(dialog, width=52)
             entry.insert(0, value)
             if key == "name" and existing:
                 entry.config(state="disabled")
-            entry.grid(row=i, column=1, padx=6, pady=3)
+            entry.grid(row=row, column=1, padx=6, pady=3)
             fields[key] = entry
+        kill_var = tk.BooleanVar(value=existing.kill_switch if existing else True)
+        ttk.Checkbutton(dialog, text="Kill switch (pre-flight leak gate + "
+                                     "block on proxy drop)",
+                        variable=kill_var).grid(
+            row=len(rows) + 2, column=1, sticky="w", padx=6, pady=3)
 
         def save() -> None:
             values = {k: e.get().strip() for k, e in fields.items()}
-            tags = [t.strip() for t in values["tags"].split(",") if t.strip()]
+            values["proxy_mode"] = mode_var.get()
+            values["kill_switch"] = kill_var.get()
             try:
                 if existing:
-                    store.update(existing.name, os_name=values["os_name"],
-                                 proxy_mode=values["proxy_mode"] or None,
-                                 proxy_url=values["proxy_url"] or None,
-                                 tags=tags, notes=values["notes"])
+                    store.update(existing.name, **dialog_update_kwargs(values))
                 else:
-                    store.create(values["name"], os_name=values["os_name"] or None,
-                                 proxy_mode=values["proxy_mode"] or "none",
-                                 proxy_url=values["proxy_url"],
-                                 tags=tags, notes=values["notes"])
+                    kwargs = dialog_update_kwargs(values)
+                    store.create(values["name"],
+                                 os_name=kwargs["os_name"] or None,
+                                 proxy_mode=kwargs["proxy_mode"] or "none",
+                                 proxy_url=kwargs["proxy_url"],
+                                 tags=kwargs["tags"], notes=kwargs["notes"],
+                                 kill_switch=kwargs["kill_switch"])
             except Exception as exc:
                 messagebox.showerror("Profile", str(exc), parent=dialog)
                 return
             dialog.destroy()
             refresh()
 
-        tk.Button(dialog, text="Save", command=save).grid(
-            row=len(rows), column=1, sticky="e", padx=6, pady=6)
-
-    def new_profile() -> None:
-        profile_dialog()
+        ttk.Button(dialog, text="Save", command=save,
+                   style="Accent.TButton").grid(
+            row=len(rows) + 3, column=1, sticky="e", padx=6, pady=8)
 
     def edit_profile() -> None:
         name = selected()
@@ -160,23 +287,60 @@ def run_gui(store: ProfileStore) -> int:
             run_bg(lambda: f"cloned to {store.clone(name, new_name, copy_session).name}",
                    "Clone")
 
-    # -- launch / test / leak ---------------------------------------------
-    def launch_selected(extra_args=None) -> None:
-        name = selected()
-        if not name:
-            return
-        # Non-daemon: the launch thread owns tor/forwarder cleanup in its
-        # finally block, so it must not be abandoned at interpreter exit.
-        thread = threading.Thread(target=_launch, args=(name, extra_args),
-                                  daemon=False)
+    def _supervised(fn) -> None:
+        thread = threading.Thread(target=fn, daemon=False)
         launch_threads.append(thread)
         thread.start()
 
-    def _launch(name: str, extra_args=None) -> None:
+    def launch_named(name: str, extra_args=None) -> None:
+        def work():
+            try:
+                store.launch(name, extra_args=extra_args,
+                             on_started=lambda p: hib.register(name, p.pid))
+            except Exception as exc:
+                schedule_error(root, messagebox.showerror, str(exc))
+            finally:
+                try:
+                    hib.unregister(name)
+                except Exception:
+                    pass
+                root.after(0, refresh)
+        _supervised(work)
+
+    def launch_selected(extra_args=None) -> None:
+        name = selected()
+        if name:
+            launch_named(name, extra_args)
+
+    def launch_burner() -> None:
+        def work():
+            try:
+                store.launch_burner(proxy_mode="tor")
+            except Exception as exc:
+                schedule_error(root, messagebox.showerror, str(exc))
+            finally:
+                root.after(0, refresh)
+        status.set("burner launching (fresh Tor circuit, shredded on exit)…")
+        _supervised(work)
+
+    def hibernate_selected() -> None:
+        name = selected()
+        if not name:
+            return
         try:
-            store.launch(name, extra_args=extra_args)
-        except Exception as exc:  # surfaced to the user, not swallowed
-            schedule_error(root, messagebox.showerror, str(exc))
+            info = hib.running().get(name)
+            if not info:
+                messagebox.showinfo("Hibernate", f"{name!r} is not running.")
+                return
+            if info.get("suspended"):
+                hib.resume(name)
+                status.set(f"{name} resumed")
+            else:
+                hib.suspend(name)
+                status.set(f"{name} hibernated (RAM frozen)")
+        except Exception as exc:
+            messagebox.showerror("Hibernate", str(exc))
+        refresh()
 
     def test_proxy() -> None:
         name = selected()
@@ -192,11 +356,10 @@ def run_gui(store: ProfileStore) -> int:
         run_bg(work, "Test Proxy")
 
     def check_leak() -> None:
-        name = selected()
+        name = selected()  # captured NOW; Yes must launch THIS profile
         if not name:
             return
-        profile = store.get(name)
-        if profile.proxy_mode == "none":
+        if store.get(name).proxy_mode == "none":
             messagebox.showinfo(
                 "Check Leak",
                 "This profile has no proxy: sites see your real IP. "
@@ -204,40 +367,133 @@ def run_gui(store: ProfileStore) -> int:
                 "proxy to leak around.")
             return
 
-        def work():
-            info = store.test_proxy(name)
-            return info
-        # Show exit IP first, then offer the in-browser page: DNS/WebRTC
-        # leaks can only be judged from inside the browser itself.
-        def work_and_offer():
-            info = work()
-            root.after(0, lambda: _offer_leak_page(name, info))
-            return f"Exit IP {info['ip']} ({info['country']})"
-        run_bg(work_and_offer, "Check Leak")
+        def run():
+            try:
+                info = store.test_proxy(name)
+            except Exception as exc:
+                schedule_error(root, messagebox.showerror, str(exc))
+                return
 
-    def _offer_leak_page(name: str, info: dict) -> None:
-        if messagebox.askyesno(
-                "Check Leak",
-                f"Exit IP: {info['ip']} ({info['country']}, "
-                f"{info['timezone']}).\n\nDNS and WebRTC leaks can only be "
-                "fully judged inside the browser. Open a leak-test page "
-                f"in profile {name!r} now?"):
-            launch_selected(extra_args=[LEAK_TEST_URL])
+            def offer():  # ONE popup: result + offer together
+                if messagebox.askyesno(
+                        "Check Leak",
+                        f"Exit IP: {info['ip']} ({info['country']}, "
+                        f"{info['timezone']}).\n\nDNS and WebRTC leaks can "
+                        "only be fully judged inside the browser. Open a "
+                        f"leak-test page in profile {name!r} now?"):
+                    launch_named(name, extra_args=[LEAK_TEST_URL])
+            root.after(0, offer)
+        threading.Thread(target=run, daemon=True).start()
+
+    def stealth_score() -> None:
+        name = selected()
+        if not name:
+            return
+        status.set(f"scoring {name} ...")
+
+        def work():
+            result = store.stealth_score(name)
+            lines = [f"Stealth Score: {result['score']}/{result['max']}", ""]
+            for c in result["checks"]:
+                lines.append(f"[{c['status']}] {c['check']}: "
+                             f"{c['points']}/{c['max']} — {c['detail']}")
+            lines.append("")
+            lines += [f"[not scored] {n}" for n in result["not_scored"]]
+            return "\n".join(lines)
+        run_bg(work, f"Stealth Score — {name}")
 
     def unlock_vault() -> None:
         passphrase = simpledialog.askstring(
-            "Vault", "Vault passphrase (migrates plaintext proxy "
-            "credentials into the encrypted vault):", show="*")
+            "Vault", "Vault passphrase (verified by decrypting the vault; "
+            "migrates plaintext proxy credentials):", show="*")
         if passphrase:
-            store.vault_passphrase = passphrase
             try:
-                migrated = store.migrate_plaintext_credentials()
+                migrated = verify_unlock(store, passphrase)
             except Exception as exc:
-                messagebox.showerror("Vault", str(exc))
+                messagebox.showerror("Vault", f"Unlock failed: {exc}")
                 return
             messagebox.showinfo(
                 "Vault", f"Unlocked. Migrated: {', '.join(migrated) or 'none'}")
             refresh()
+
+    def export_pack() -> None:
+        name = selected()
+        if not name:
+            return
+        passphrase = simpledialog.askstring(
+            "Export .dostpack", "Pack passphrase (only this opens the pack):",
+            show="*")
+        if not passphrase:
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Export .dostpack", initialfile=f"{name}.dostpack",
+            defaultextension=".dostpack")
+        if not dest:
+            return
+        from . import dostpack
+        run_bg(lambda: f"exported {dostpack.export_pack(store, name, passphrase, dest)}",
+               "Export pack")
+
+    def import_pack() -> None:
+        src = filedialog.askopenfilename(
+            title="Import .dostpack",
+            filetypes=[("Dost pack", "*.dostpack"), ("All files", "*.*")])
+        if not src:
+            return
+        passphrase = simpledialog.askstring(
+            "Import .dostpack", "Pack passphrase:", show="*")
+        if not passphrase:
+            return
+        from . import dostpack
+        run_bg(lambda: f"imported {dostpack.import_pack(store, src, passphrase).name!r}",
+               "Import pack")
+
+    def routing_editor() -> None:
+        from .routing import RoutingStore
+        routing = RoutingStore(store.home)
+        dialog = tk.Toplevel(root)
+        dialog.title("URL routing rules")
+        dialog.configure(bg=DARK["bg"])
+        ttk.Label(dialog, text="First match wins. Pattern: example.com, "
+                               "*.example.com, or substring. "
+                               "Profile: name or 'burner'.").pack(
+            padx=10, pady=8, anchor="w")
+        listbox = tk.Listbox(dialog, width=64, height=10, bg=DARK["panel"],
+                             fg=DARK["fg"], selectbackground=DARK["accent"])
+        listbox.pack(padx=10, pady=4)
+
+        def reload_rules():
+            listbox.delete(0, "end")
+            data = routing.load()
+            for rule in data["rules"]:
+                listbox.insert("end", f"{rule['pattern']}  ->  {rule['profile']}")
+            listbox.insert("end", f"(default)  ->  {data['default'] or '(none)'}")
+        reload_rules()
+        pattern_var, profile_var = tk.StringVar(), tk.StringVar()
+        row = ttk.Frame(dialog)
+        row.pack(padx=10, pady=6, fill="x")
+        ttk.Entry(row, textvariable=pattern_var, width=28).pack(side="left", padx=3)
+        ttk.Entry(row, textvariable=profile_var, width=20).pack(side="left", padx=3)
+
+        def add_rule():
+            if pattern_var.get().strip() and profile_var.get().strip():
+                routing.add(pattern_var.get().strip(), profile_var.get().strip())
+                reload_rules()
+
+        def remove_rule():
+            sel = listbox.curselection()
+            data = routing.load()
+            if sel and sel[0] < len(data["rules"]):
+                routing.remove(data["rules"][sel[0]]["pattern"])
+                reload_rules()
+
+        def set_default():
+            if profile_var.get().strip():
+                routing.set_default(profile_var.get().strip())
+                reload_rules()
+        ttk.Button(row, text="Add rule", command=add_rule).pack(side="left", padx=3)
+        ttk.Button(row, text="Remove selected", command=remove_rule).pack(side="left", padx=3)
+        ttk.Button(row, text="Set as default", command=set_default).pack(side="left", padx=3)
 
     def run_setup_gui() -> None:
         from .setup import run_setup
@@ -256,18 +512,30 @@ def run_gui(store: ProfileStore) -> int:
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    buttons = [("Launch", launch_selected), ("New", new_profile),
-               ("Edit", edit_profile), ("Clone", clone_profile),
-               ("Delete", delete_profile), ("Test Proxy", test_proxy),
-               ("Check Leak", check_leak), ("Unlock Vault", unlock_vault),
-               ("Setup", run_setup_gui), ("Refresh", refresh)]
-    bar = tk.Frame(root)
-    bar.pack(pady=6)
-    for label, cmd in buttons:
-        tk.Button(bar, text=label, command=cmd).pack(side="left", padx=3)
+    rows = [
+        [("▶ Launch", launch_selected, "Accent.TButton"),
+         ("🔥 Burner", launch_burner, None),
+         ("New", lambda: profile_dialog(), None),
+         ("Edit", edit_profile, None), ("Clone", clone_profile, None),
+         ("Delete", delete_profile, None),
+         ("Hibernate/Wake", hibernate_selected, None)],
+        [("Test Proxy", test_proxy, None), ("Check Leak", check_leak, None),
+         ("Stealth Score", stealth_score, None),
+         ("Unlock Vault", unlock_vault, None),
+         ("Export Pack", export_pack, None),
+         ("Import Pack", import_pack, None),
+         ("URL Routing", routing_editor, None),
+         ("Setup", run_setup_gui, None), ("Refresh", refresh, None)],
+    ]
+    for buttons in rows:
+        bar = ttk.Frame(root)
+        bar.pack(pady=3)
+        for label, cmd, style_name in buttons:
+            ttk.Button(bar, text=label, command=cmd,
+                       style=style_name or "TButton").pack(side="left", padx=3)
 
     refresh()
-    # First-run: no engine -> offer zero-setup instead of a dead error.
+    root.after(3000, refresh_loop)
     if not engine_mod.find_camoufox(store.project_root):
         if messagebox.askyesno(
                 "Dost setup",
@@ -275,7 +543,6 @@ def run_gui(store: ProfileStore) -> int:
                 "(engine + policies + Tor, checksum-verified)?"):
             run_setup_gui()
     root.mainloop()
-    # Belt-and-braces: never exit while a launch thread still owns cleanup.
     for thread in launch_threads:
         thread.join()
     return 0

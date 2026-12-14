@@ -13,8 +13,24 @@ it, and it forwards to the real upstream adding credentials:
 HTTP/1.1 keep-alive: requests are parsed/framed one by one on a
 persistent connection (Content-Length + chunked bodies), auth is
 re-injected on every request, Connection: close from either side is
-honoured, and ambiguous framing falls back to close-relay. A tunnel is
-never reused raw without re-auth.
+honoured (response version decides for the upstream side), an idle
+upstream socket closed between requests is transparently reconnected
+once, 101 Switching Protocols switches to raw relay, and ambiguous
+framing falls back to close-relay. A tunnel is never reused raw
+without re-auth.
+
+Chaining (v0.3): an Upstream may carry a ``via`` upstream. The tunnel
+to the final upstream is opened THROUGH ``via`` first, then the final
+upstream's protocol (SOCKS5 auth / HTTP CONNECT auth) is spoken over
+that tunnel, so credentials are presented at every hop. This powers
+tor_then_proxy (via=Tor SOCKS5, final=custom proxy: exit IP is the
+custom proxy's, ISP sees only Tor). proxy_then_tor is NOT done here --
+a remote proxy cannot reach the local Tor daemon; instead Tor itself
+is configured to egress through the custom proxy (see tor_manager).
+
+Kill switch (v0.3): with kill_switch=True a health monitor watches
+the first hop; while it is unreachable the forwarder answers 503 to
+everything instead of failing open, and recovers automatically.
 
 Limitations: HTTP/1.1 only, no header rewriting beyond auth + hop-by-hop
 cleanup, no caching, one thread per connection. This is a local
@@ -42,6 +58,7 @@ class Upstream:
     port: int
     username: str = ""
     password: str = ""
+    via: "Upstream | None" = None  # chain: reach this upstream through via
 
     @classmethod
     def parse(cls, url: str) -> "Upstream":
@@ -153,8 +170,13 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return data
 
 
-def _socks5_connect(up: Upstream, host: str, port: int) -> socket.socket:
-    sock = socket.create_connection((up.host, up.port), timeout=30)
+def _socks5_connect(up: Upstream, host: str, port: int,
+                    sock: socket.socket | None = None) -> socket.socket:
+    """SOCKS5 handshake to (host, port). With ``sock`` given, the
+    handshake runs over an existing tunnel (chaining); otherwise a
+    fresh TCP connection to the upstream is opened."""
+    if sock is None:
+        sock = socket.create_connection((up.host, up.port), timeout=30)
     try:
         methods = b"\x00\x02" if up.username else b"\x00"
         sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
@@ -189,6 +211,61 @@ def _socks5_connect(up: Upstream, host: str, port: int) -> socket.socket:
     # or idle CONNECT tunnels (WebSockets/SSE) get dropped.
     sock.settimeout(None)
     return sock
+
+
+def _http_connect(up: Upstream, host: str, port: int,
+                  sock: socket.socket | None = None) -> socket.socket:
+    """HTTP CONNECT to (host, port) through upstream ``up`` (auth
+    injected), over a fresh connection or an existing tunnel (chain)."""
+    if sock is None:
+        sock = socket.create_connection((up.host, up.port), timeout=30)
+    try:
+        target = f"{host}:{port}"
+        request = (f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+                   + (up.auth_header() if up.username else "")
+                   + "Connection: close\r\n\r\n")
+        sock.sendall(request.encode("iso-8859-1"))
+        buf = _Buffered(sock)
+        head = buf.read_until(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0]
+        if b" 200" not in status:
+            raise ConnectionError(
+                f"upstream CONNECT failed: {status.decode('iso-8859-1', 'replace')}")
+        if buf.buf:
+            # Bytes past the CONNECT head belong to the tunnel; they
+            # cannot be pushed back into a raw socket. This only
+            # happens if the origin spoke first, which CONNECT targets
+            # (TLS etc.) do not. Fail loudly rather than lose bytes.
+            raise ConnectionError("unexpected bytes after upstream CONNECT head")
+    except BaseException:
+        sock.close()
+        raise
+    sock.settimeout(None)
+    return sock
+
+
+def connect_through(up: Upstream, host: str, port: int) -> socket.socket:
+    """Open a tunnel to (host, port) through upstream chain ``up``.
+
+    Order: if up.via is set, first tunnel to up.host:up.port through
+    via (recursively), then speak up's own protocol over that tunnel.
+    Credentials are presented at every hop."""
+    if up.via is not None:
+        tunnel = connect_through(up.via, up.host, up.port)
+        tunnel.settimeout(30)
+        if up.scheme == "socks5":
+            return _socks5_connect(up, host, port, sock=tunnel)
+        return _http_connect(up, host, port, sock=tunnel)
+    if up.scheme == "socks5":
+        return _socks5_connect(up, host, port)
+    return _http_connect(up, host, port)
+
+
+def first_hop(up: Upstream) -> Upstream:
+    """The hop we connect to directly (health-check target)."""
+    while up.via is not None:
+        up = up.via
+    return up
 
 
 class _Buffered:
@@ -309,8 +386,16 @@ def _forward_body(src: _Buffered, dst: _Buffered, kind: str, length: int) -> Non
 
 
 class ProxyForwarder:
-    def __init__(self, upstream: Upstream, listen_port: int = 0):
+    def __init__(self, upstream: Upstream, listen_port: int = 0,
+                 kill_switch: bool = False, health_interval: float = 15.0):
         self.upstream = upstream
+        self.kill_switch = kill_switch
+        self.health_interval = health_interval
+        # Kill-switch state: while blocked, every request gets 503
+        # instead of any chance of failing open. Set by the health
+        # monitor (or directly in tests / by the launcher).
+        self.blocked = False
+        self.block_reason = ""
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server.bind(("127.0.0.1", listen_port))
@@ -321,6 +406,8 @@ class ProxyForwarder:
         self._server.listen(64)
         self._running = True
         threading.Thread(target=self._accept_loop, daemon=True).start()
+        if self.kill_switch:
+            threading.Thread(target=self._health_loop, daemon=True).start()
 
     def stop(self) -> None:
         self._running = False
@@ -328,6 +415,37 @@ class ProxyForwarder:
             self._server.close()
         except OSError:
             pass
+
+    def set_blocked(self, blocked: bool, reason: str = "") -> None:
+        self.blocked = blocked
+        self.block_reason = reason if blocked else ""
+
+    def upstream_reachable(self, timeout: float = 3.0) -> bool:
+        hop = first_hop(self.upstream)
+        try:
+            with socket.create_connection((hop.host, hop.port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def check_health_once(self) -> bool:
+        """One kill-switch health probe; updates blocked state."""
+        ok = self.upstream_reachable()
+        if ok and self.blocked:
+            self.set_blocked(False)
+        elif not ok and not self.blocked:
+            hop = first_hop(self.upstream)
+            self.set_blocked(
+                True, f"upstream {hop.host}:{hop.port} unreachable; "
+                      "kill switch blocking outbound requests")
+        return ok
+
+    def _health_loop(self) -> None:
+        import time as _time
+        while self._running:
+            _time.sleep(self.health_interval)
+            if self._running:
+                self.check_health_once()
 
     def _accept_loop(self) -> None:
         while self._running:
@@ -340,6 +458,14 @@ class ProxyForwarder:
     def _handle(self, client_sock: socket.socket) -> None:
         client = _Buffered(client_sock)
         remote: _Buffered | None = None  # reused upstream (HTTP proxy only)
+        if self.kill_switch and self.blocked:
+            try:
+                client.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                               b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            client.close()
+            return
         try:
             while True:
                 head = client.read_until(b"\r\n\r\n")
@@ -378,105 +504,156 @@ class ProxyForwarder:
 
     def _handle_connect(self, client: _Buffered, target, version, headers) -> None:
         host, _, port = target.rpartition(":")
-        if self.upstream.scheme == "socks5":
-            remote_sock = _socks5_connect(self.upstream, host, int(port))
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            _relay(client.sock, remote_sock, initial_a=bytes(client.buf))
-        else:
-            remote_sock = socket.create_connection(
-                (self.upstream.host, self.upstream.port), timeout=30)
-            kept = [(k, v) for k, v in headers if k.lower() not in _HOP]
-            request = (f"CONNECT {target} {version}\r\n"
-                       + "".join(f"{k}: {v}\r\n" for k, v in kept)
-                       + (self.upstream.auth_header() if self.upstream.username else "")
-                       + "Connection: close\r\n\r\n")
-            remote_sock.sendall(request.encode("iso-8859-1"))
-            remote = _Buffered(remote_sock)
-            response = remote.read_until(b"\r\n\r\n")
-            client.sendall(response)
-            if b" 200" not in response.split(b"\r\n", 1)[0]:
-                remote.close()
-                return
-            remote_sock.settimeout(None)
-            _relay(client.sock, remote_sock,
-                   initial_a=bytes(client.buf), initial_b=bytes(remote.buf))
+        # Chain-aware tunnel (single hop included): credentials are
+        # presented at every hop by connect_through.
+        remote_sock = connect_through(self.upstream, host.strip("[]"), int(port))
+        client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        _relay(client.sock, remote_sock, initial_a=bytes(client.buf))
+
+    def _read_body_raw(self, client: _Buffered, kind: str,
+                       length: int) -> bytes | None:
+        """Buffer a framed request body so the request is replayable
+        (needed for the idle-socket reconnect retry). Returns None if
+        too large to buffer safely; caller then streams (no retry)."""
+        if kind == "none":
+            return b""
+        if kind == "length":
+            if length > 8 * 1024 * 1024:
+                return None
+            return client.read_exact(length)
+        if kind == "chunked":
+            out = bytearray()
+            while True:
+                line = client.read_line()
+                out += line
+                try:
+                    size = int(line.strip().split(b";", 1)[0], 16)
+                except ValueError:
+                    raise ConnectionError("bad chunk size") from None
+                if size == 0:
+                    while True:
+                        trailer = client.read_line()
+                        out += trailer
+                        if trailer == b"\r\n":
+                            return bytes(out)
+                out += client.read_exact(size + 2)
+                if len(out) > 64 * 1024 * 1024:
+                    raise ConnectionError("request body too large to buffer")
+        return None
 
     def _handle_http(self, client: _Buffered, remote: _Buffered | None,
                      method, target, version, headers) -> tuple[bool, _Buffered | None]:
         """Forward one plain-HTTP request; return (keep_client_alive, remote).
 
-        Auth is re-injected on every request, including keep-alive reuses;
-        a tunnel is never reused raw without re-auth.
+        Auth is re-injected on every request, including keep-alive
+        reuses; a tunnel is never reused raw without re-auth. If a
+        REUSED upstream socket turns out to have been closed while
+        idle (no response bytes received), reconnect and replay the
+        request exactly once.
         """
         kind, length = _framing(headers)
         client_close = _wants_close(headers, version)
         ambiguous = kind == "ambiguous"
+        upgrade = bool(_header_values(headers, "upgrade"))
 
-        if self.upstream.scheme == "socks5":
+        # Direct-to-origin mode: SOCKS5 final hop, or any chain. The
+        # tunnel goes to the origin; request is sent in origin-form.
+        # Plain single HTTP upstream keeps the keep-alive proxy path.
+        direct = self.upstream.scheme == "socks5" or self.upstream.via is not None
+        if direct:
             parts = urlsplit(target)
             host = parts.hostname or ""
             port = parts.port or 80
             path = parts.path or "/"
             if parts.query:
                 path += "?" + parts.query
-            remote = _Buffered(_socks5_connect(self.upstream, host, port))
             request_line = f"{method} {path} {version}"
             extra = ""
-            upstream_reuse = False  # fresh SOCKS conn per request
         else:
-            if remote is None:
-                remote = self._open_upstream()
             request_line = f"{method} {target} {version}"
             extra = self.upstream.auth_header() if self.upstream.username else ""
-            upstream_reuse = True
 
-        kept = [(k, v) for k, v in headers if k.lower() not in _HOP]
+        kept = [(k, v) for k, v in headers
+                if (k.lower() not in _HOP
+                    and k.lower() not in ("content-length", "transfer-encoding"))
+                or (upgrade and k.lower() in ("upgrade", "connection"))]
         for name in ("content-length", "transfer-encoding"):
             for value in _header_values(headers, name):
                 kept.append((name.title(), value))
         close_upstream = ambiguous or client_close
-        request = (request_line + "\r\n"
-                   + "".join(f"{k}: {v}\r\n" for k, v in kept) + extra
-                   + f"Connection: {'close' if close_upstream else 'keep-alive'}\r\n\r\n")
-        remote.sendall(request.encode("iso-8859-1"))
+        if upgrade:
+            conn_line = ""  # client's Connection: Upgrade already kept
+        else:
+            conn_line = f"Connection: {'close' if close_upstream else 'keep-alive'}\r\n"
+        request_head = (request_line + "\r\n"
+                        + "".join(f"{k}: {v}\r\n" for k, v in kept) + extra
+                        + conn_line + "\r\n").encode("iso-8859-1")
 
-        if ambiguous:
-            # Cannot frame the body safely: relay raw until EOF, then
-            # close both sides. Auth was injected for this request; the
-            # tunnel is never reused.
-            _relay(client.sock, remote.sock, initial_a=bytes(client.buf))
-            return False, None
+        body = None if ambiguous else self._read_body_raw(client, kind, length)
 
-        _forward_body(client, remote, kind, length)
-
-        while True:  # skip 1xx interim heads (except 101)
-            resp_head = remote.read_until(b"\r\n\r\n")
-            if not resp_head or b"\r\n\r\n" not in resp_head:
-                raise ConnectionError("upstream closed without a response")
-            status_line, resp_headers = _parse_head(resp_head[:-4])
-            status = int(status_line.split(" ")[1])
-            if 100 <= status < 200 and status != 101:
-                continue
+        reused = remote is not None
+        attempts = 2 if (reused and body is not None) else 1
+        for attempt in range(attempts):
+            if direct:
+                remote = _Buffered(connect_through(self.upstream, host, port))
+            elif remote is None:
+                remote = self._open_upstream()
+            try:
+                remote.sendall(request_head)
+                if ambiguous:
+                    _relay(client.sock, remote.sock, initial_a=bytes(client.buf))
+                    return False, None
+                if body is not None:
+                    if body:
+                        remote.sendall(body)
+                else:  # too large to buffer: stream, no retry possible
+                    _forward_body(client, remote, kind, length)
+                resp_head, status_line, resp_headers, status = self._read_response_head(remote)
+            except (OSError, ConnectionError):
+                # Idle keep-alive socket closed by upstream between
+                # requests: no response bytes were received and the
+                # request is fully replayable -> reconnect once.
+                if attempt + 1 < attempts:
+                    remote.close()
+                    remote = None
+                    continue
+                raise
             break
 
         resp_kind, resp_length = _framing(resp_headers)
+        resp_version = status_line.split(" ", 1)[0]
         no_body = (method.upper() == "HEAD" or status in (204, 304)
                    or 100 <= status < 200)
-        upstream_close = _wants_close(resp_headers, version) or resp_kind == "ambiguous"
+        # Response version decides upstream keep-alive (an HTTP/1.0
+        # upstream omitting Connection: close still closes).
+        upstream_close = (_wants_close(resp_headers, resp_version)
+                          or resp_kind == "ambiguous" or direct)
         keep_alive = not (client_close or upstream_close)
-        if not no_body and resp_kind == "none":
+        if status == 101:
+            keep_alive = False
+        if not no_body and resp_kind == "none" and status != 101:
             keep_alive = False  # body delimited by EOF
             upstream_close = True
 
-        kept_resp = [(k, v) for k, v in resp_headers if k.lower() not in _HOP]
+        kept_resp = [(k, v) for k, v in resp_headers
+                     if (k.lower() not in _HOP
+                         and k.lower() not in ("content-length", "transfer-encoding"))
+                     or (status == 101 and k.lower() in ("upgrade", "connection"))]
         for name in ("content-length", "transfer-encoding"):
             for value in _header_values(resp_headers, name):
                 kept_resp.append((name.title(), value))
+        conn_resp = "" if status == 101 else \
+            f"Connection: {'keep-alive' if keep_alive else 'close'}\r\n"
         out_head = (status_line + "\r\n"
                     + "".join(f"{k}: {v}\r\n" for k, v in kept_resp)
-                    + f"Connection: {'keep-alive' if keep_alive else 'close'}\r\n\r\n")
+                    + conn_resp + "\r\n")
         client.sendall(out_head.encode("iso-8859-1"))
 
+        if status == 101:
+            # WebSocket etc.: raw relay from here, buffered bytes first.
+            _relay(client.sock, remote.sock,
+                   initial_a=bytes(client.buf), initial_b=bytes(remote.buf))
+            return False, None
         if no_body:
             pass
         elif resp_kind in ("length", "chunked"):
@@ -491,7 +668,19 @@ class ProxyForwarder:
                     break
                 client.sendall(chunk)
 
-        if upstream_close or not upstream_reuse:
+        if upstream_close:
             remote.close()
             remote = None
         return keep_alive, remote
+
+    @staticmethod
+    def _read_response_head(remote: _Buffered):
+        while True:  # skip 1xx interim heads (except 101)
+            resp_head = remote.read_until(b"\r\n\r\n")
+            if not resp_head or b"\r\n\r\n" not in resp_head:
+                raise ConnectionError("upstream closed without a response")
+            status_line, resp_headers = _parse_head(resp_head[:-4])
+            status = int(status_line.split(" ")[1])
+            if 100 <= status < 200 and status != 101:
+                continue
+            return resp_head, status_line, resp_headers, status

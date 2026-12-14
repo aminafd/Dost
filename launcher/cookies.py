@@ -48,6 +48,12 @@ def export_cookies(browser_dir: Path) -> list[dict]:
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "cookies.sqlite"
         shutil.copy(db, copy)  # copy first: browser may hold the lock
+        # WAL mode: recent cookies may live only in -wal/-shm until a
+        # checkpoint; copy them too or export silently misses writes.
+        for suffix in ("-wal", "-shm"):
+            side = Path(str(db) + suffix)
+            if side.exists():
+                shutil.copy(side, Path(str(copy) + suffix))
         conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
         try:
             rows = conn.execute(
@@ -108,8 +114,12 @@ def parse_netscape(text: str) -> list[dict]:
         if len(fields) < 7:
             continue
         domain, _sub, path, secure, expiry, name, value = fields[:7]
+        try:
+            expiry_i = int(float(expiry)) if expiry else 0
+        except ValueError:
+            expiry_i = 0  # tolerate junk expiry instead of crashing
         out.append({"name": name, "value": value, "domain": domain,
-                    "path": path or "/", "expiry": int(expiry or 0),
+                    "path": path or "/", "expiry": expiry_i,
                     "secure": secure.upper() == "TRUE", "httpOnly": http_only,
                     "sameSite": 0})
     return out

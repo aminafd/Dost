@@ -36,6 +36,28 @@ def process_tree_pids(root_pid: int, snapshot: list[tuple[int, int]]) -> list[in
     return order
 
 
+def _windows_kernel32():
+    """kernel32 with 64-bit-safe signatures.
+
+    HANDLE restype/argtypes MUST be set: ctypes defaults restype to
+    32-bit c_int, which truncates 64-bit HANDLEs from
+    CreateToolhelp32Snapshot/OpenProcess on 64-bit Windows."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.Process32First.restype = wintypes.BOOL
+    kernel32.Process32Next.restype = wintypes.BOOL
+    return kernel32
+
+
 def _windows_snapshot() -> list[tuple[int, int]]:
     """(pid, ppid) for every process via Toolhelp32 (Windows only)."""
     import ctypes
@@ -52,9 +74,9 @@ def _windows_snapshot() -> list[tuple[int, int]]:
                     ("dwFlags", wintypes.DWORD),
                     ("szExeFile", ctypes.c_char * 260)]
 
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32 = _windows_kernel32()
     snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
-    if snap == -1:
+    if not snap or snap == -1:
         raise RuntimeError("CreateToolhelp32Snapshot failed")
     pairs = []
     try:
@@ -69,36 +91,100 @@ def _windows_snapshot() -> list[tuple[int, int]]:
     return pairs
 
 
+def _windows_action_one(resume: bool):
+    import ctypes
+    kernel32 = _windows_kernel32()
+    ntdll = ctypes.windll.ntdll  # type: ignore[attr-defined]
+    from ctypes import wintypes
+    action = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+    action.restype = ctypes.c_long  # NTSTATUS
+    action.argtypes = [wintypes.HANDLE]
+
+    def act(pid: int) -> None:
+        handle = kernel32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+        if not handle:
+            raise RuntimeError(f"OpenProcess failed for pid {pid}")
+        try:
+            status = action(handle)
+            if status != 0:
+                raise RuntimeError(
+                    f"Nt{'Resume' if resume else 'Suspend'}Process "
+                    f"failed for pid {pid} (status {status:#x})")
+        finally:
+            kernel32.CloseHandle(handle)
+    return act
+
+
 def _windows_suspend_tree(root_pid: int, resume: bool = False,
                           snapshot=None, suspend_one=None) -> list[int]:
-    """Suspend/resume root + descendants. snapshot/suspend_one are
-    injectable for tests; defaults use ctypes NtSuspend/NtResumeProcess."""
+    """Suspend/resume root + descendants, best-effort per process.
+
+    A short-lived child exiting mid-loop must not abort the walk and
+    leave earlier children frozen while the browser runs: per-process
+    errors are collected and the walk continues. Only failure on the
+    ROOT is fatal -- and then already-suspended children are resumed
+    so the tree is never left half-frozen. Returns PIDs acted on.
+    snapshot/suspend_one are injectable for tests."""
     pids = process_tree_pids(root_pid, snapshot if snapshot is not None
                              else _windows_snapshot())
     # Suspend children first, resume root first, so nothing spawns into
     # a half-frozen tree.
     ordered = pids if resume else list(reversed(pids))
+    _injected = suspend_one is not None
     if suspend_one is None:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        ntdll = ctypes.windll.ntdll  # type: ignore[attr-defined]
-        action = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+        suspend_one = _windows_action_one(resume)
+    done, errors = [], []
+    for pid in ordered:
+        try:
+            suspend_one(pid)
+            done.append(pid)
+        except Exception as exc:  # child exited / access denied: continue
+            errors.append((pid, exc))
+    root_failed = any(pid == root_pid for pid, _ in errors)
+    if root_failed:
+        if not resume and done:
+            # Roll back: resume what we froze, never half-freeze.
+            # Injected suspend_one (tests) doubles as the rollback
+            # callable; the real path needs the resume action.
+            rollback = suspend_one if _injected else _windows_action_one(True)
+            for pid in done:
+                try:
+                    rollback(pid)
+                except Exception:
+                    pass
+        raise RuntimeError(
+            f"could not {'resume' if resume else 'suspend'} root pid "
+            f"{root_pid}: {dict(errors)[root_pid]}")
+    return done
 
-        def suspend_one(pid: int) -> None:
-            handle = kernel32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+
+def _windows_terminate_tree(root_pid: int, snapshot=None,
+                            terminate_one=None) -> list[int]:
+    """Terminate root + descendants, children first, best-effort.
+    Killing only the root orphans Windows GPU/content children (or
+    leaves them stuck suspended)."""
+    pids = process_tree_pids(root_pid, snapshot if snapshot is not None
+                             else _windows_snapshot())
+    if terminate_one is None:
+        kernel32 = _windows_kernel32()
+
+        def terminate_one(pid: int) -> None:
+            handle = kernel32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
             if not handle:
                 raise RuntimeError(f"OpenProcess failed for pid {pid}")
             try:
-                status = action(handle)
-                if status != 0:
-                    raise RuntimeError(
-                        f"Nt{'Resume' if resume else 'Suspend'}Process "
-                        f"failed for pid {pid} (status {status:#x})")
+                if not kernel32.TerminateProcess(handle, 0):
+                    raise RuntimeError(f"TerminateProcess failed for pid {pid}")
             finally:
                 kernel32.CloseHandle(handle)
-    for pid in ordered:
-        suspend_one(pid)
-    return pids
+    done = []
+    for pid in reversed(pids):  # children first, root last
+        try:
+            terminate_one(pid)
+            done.append(pid)
+        except Exception:
+            continue  # already gone is fine when closing
+    return done
 
 
 class HibernationManager:
@@ -187,8 +273,25 @@ class HibernationManager:
         _windows_suspend_tree(data[name]["pid"], resume=resume)
 
     def close(self, name: str) -> None:
-        self._signal(name, signal.SIGTERM)
+        data = self._load()
+        if name not in data:
+            raise KeyError(f"profile not registered as running: {name}")
+        if os.name == "nt":
+            # Whole tree, children first -- root-only kill orphans
+            # GPU/content children (possibly stuck suspended).
+            if data[name].get("suspended"):
+                try:
+                    _windows_suspend_tree(data[name]["pid"], resume=True)
+                except Exception:
+                    pass
+            _windows_terminate_tree(data[name]["pid"])
+        else:
+            self._signal(name, signal.SIGTERM)
         self.unregister(name)
+
+    def running(self) -> dict:
+        """{name: {pid, suspended, last_active}} for the GUI/CLI."""
+        return self._load()
 
     def hibernate_idle(self, idle_seconds: float) -> list[str]:
         done = []

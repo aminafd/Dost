@@ -18,7 +18,10 @@ from .tor_manager import TorManager, profile_credentials
 from .vault import Vault
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-PROXY_MODES = ("none", "tor", "custom")
+PROXY_MODES = ("none", "tor", "custom", "tor_then_proxy", "proxy_then_tor")
+# Modes that need a custom proxy_url as well as Tor:
+CHAIN_MODES = ("tor_then_proxy", "proxy_then_tor")
+PROXIED_MODES = ("tor", "custom") + CHAIN_MODES
 _MANAGED_START = "// --- dost managed prefs (do not edit) ---"
 _MANAGED_END = "// --- end managed prefs ---"
 
@@ -43,6 +46,10 @@ class Profile:
     firefox_version: str = "128.0"
     tags: list = field(default_factory=list)
     notes: str = ""
+    # Kill switch (v0.3): pre-flight leak gate + mid-session forwarder
+    # block on upstream drop. Default ON for proxied profiles; the
+    # gate can be overridden per launch with --force.
+    kill_switch: bool = True
     geo_cache: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
@@ -56,8 +63,8 @@ class Profile:
             raise ValueError("profile name must be 1-64 chars: letters, digits, - or _")
         if self.proxy_mode not in PROXY_MODES:
             raise ValueError(f"proxy_mode must be one of {PROXY_MODES}")
-        if self.proxy_mode == "custom" and not self.proxy_url:
-            raise ValueError("custom proxy mode needs proxy_url")
+        if self.proxy_mode in ("custom",) + CHAIN_MODES and not self.proxy_url:
+            raise ValueError(f"{self.proxy_mode} proxy mode needs proxy_url")
 
 
 class ProfileStore:
@@ -115,6 +122,11 @@ class ProfileStore:
         vault = self._vault()
         if vault is None or not ref:
             return
+        # Never wipe a secret another profile still references (e.g.
+        # legacy clones that shared a ref before v0.3 blocked that).
+        for data in self._load_index().values():
+            if data.get("proxy_credential_ref") == ref:
+                return
         data = self._load_secrets()
         if data.get("proxy_credentials", {}).pop(ref, None) is not None:
             vault.save(data)
@@ -183,6 +195,8 @@ class ProfileStore:
             profile.proxy_url = up.to_url(include_credentials=False)
         else:
             profile.proxy_url = up.to_url(include_credentials=True)
+            if not (up.username or up.password):
+                profile.proxy_credential_ref = ""
 
     # -- CRUD ----------------------------------------------------------
     def _load_index(self) -> dict:
@@ -196,11 +210,13 @@ class ProfileStore:
 
     def create(self, name: str, seed: str | None = None, os_name: str | None = None,
                proxy_mode: str = "none", proxy_url: str = "",
-               tags: list | None = None, notes: str = "") -> Profile:
+               tags: list | None = None, notes: str = "",
+               kill_switch: bool = True) -> Profile:
         profile = Profile(name=name, seed=seed or name, os_name=os_name,
                           proxy_mode=proxy_mode, proxy_url=proxy_url,
-                          tags=list(tags or []), notes=notes)
-        if proxy_mode == "custom" and proxy_url:
+                          tags=list(tags or []), notes=notes,
+                          kill_switch=kill_switch)
+        if proxy_mode in ("custom",) + CHAIN_MODES and proxy_url:
             self._store_proxy(profile, proxy_url)
         profile.validate()
         index = self._load_index()
@@ -226,11 +242,15 @@ class ProfileStore:
                 for _, v in sorted(self._load_index().items())]
 
     def update(self, name: str, *, os_name=None, proxy_mode=None,
-               proxy_url=None, tags=None, notes=None, seed=None) -> Profile:
+               proxy_url=None, tags=None, notes=None, seed=None,
+               kill_switch=None) -> Profile:
         index = self._load_index()
         if name not in index:
             raise KeyError(f"no such profile: {name}")
         profile = Profile.from_dict(index[name])
+        old_ref = profile.proxy_credential_ref
+        if kill_switch is not None:
+            profile.kill_switch = bool(kill_switch)
         if os_name is not None:
             profile.os_name = os_name or None
         if seed is not None:
@@ -248,9 +268,17 @@ class ProfileStore:
                     profile.proxy_mode = "custom"
             else:
                 profile.proxy_url = ""
+                profile.proxy_credential_ref = ""
+        if profile.proxy_mode in ("none", "tor"):
+            # Switching away from a custom proxy: drop its URL and do
+            # not leave an orphaned vault secret behind.
+            profile.proxy_url = ""
+            profile.proxy_credential_ref = ""
         profile.validate()
         index[name] = asdict(profile)
         self._save_index(index)
+        if old_ref and old_ref != profile.proxy_credential_ref:
+            self._delete_secret(old_ref)  # refcount-guarded
         return profile
 
     def clone(self, name: str, new_name: str, copy_session: bool = False) -> Profile:
@@ -261,13 +289,22 @@ class ProfileStore:
         index = self._load_index()
         if new_name in index:
             raise ValueError(f"profile already exists: {new_name}")
+        if source.proxy_credential_ref and not self.vault_passphrase:
+            # Sharing the ref would mean deleting either profile wipes
+            # the other's credentials. Block until unlocked so the
+            # clone gets its own copied secret.
+            raise RuntimeError(
+                f"profile {name!r} has vault-encrypted proxy credentials; "
+                "unlock the vault (DOST_VAULT_PASSPHRASE / GUI unlock) "
+                "before cloning it")
         clone = Profile(
             name=new_name, seed=f"{new_name}-{_secrets.token_hex(4)}",
             os_name=source.os_name, proxy_mode=source.proxy_mode,
             proxy_url=source.proxy_url,
             proxy_credential_ref=source.proxy_credential_ref,
             firefox_version=source.firefox_version,
-            tags=list(source.tags), notes=source.notes)
+            tags=list(source.tags), notes=source.notes,
+            kill_switch=source.kill_switch)
         clone.validate()
         # Copy vault credentials under the clone's own ref when unlocked.
         if source.proxy_credential_ref and self.vault_passphrase:
@@ -334,8 +371,9 @@ class ProfileStore:
             ]
         return prefs
 
-    def _write_managed_prefs(self, profile: Profile, prefs: list[str]) -> None:
-        user_js = self.browser_dir(profile.name) / "user.js"
+    def _write_managed_prefs(self, profile: Profile, prefs: list[str],
+                             browser_dir: Path | None = None) -> None:
+        user_js = (browser_dir or self.browser_dir(profile.name)) / "user.js"
         existing = user_js.read_text() if user_js.exists() else ""
         head, tail = existing, ""
         if _MANAGED_START in existing:
@@ -366,6 +404,63 @@ class ProfileStore:
             index[profile.name]["geo_cache"] = profile.geo_cache
             self._save_index(index)
 
+    # -- forwarder / tor wiring ------------------------------------------
+    def _tor_upstream(self, profile: Profile, tor_port: int) -> Upstream:
+        user, password = profile_credentials(profile.name)
+        return Upstream("socks5", "127.0.0.1", tor_port, user, password)
+
+    def _start_forwarder(self, profile: Profile):
+        """Start tor (if the mode needs it) + local forwarder.
+
+        Returns (forwarder_or_None, tor_or_None, tor_port).
+        Chaining:
+        * tor_then_proxy: forwarder -> Tor (per-profile circuit creds)
+          -> custom proxy -> site. ISP sees Tor; site sees the custom
+          proxy's clean IP instead of a flagged Tor exit.
+        * proxy_then_tor: Tor daemon itself egresses through the
+          custom proxy (Tor --Socks5Proxy/--HTTPSProxy), forwarder ->
+          Tor -> custom proxy -> Tor network. ISP/local network sees
+          only the proxy; the proxy sees a Tor entry connection.
+          (Forwarder-level chaining this way is impossible: a remote
+          proxy cannot reach the local Tor daemon.)
+        A dedicated Tor instance/port/data-dir is used for
+        proxy_then_tor so it never clashes with the plain-Tor daemon.
+        """
+        mode = profile.proxy_mode
+        if mode == "none":
+            return None, None, 9050
+        tor = None
+        tor_port = 9050
+        if mode == "custom":
+            upstream = self.resolve_upstream(profile)
+        elif mode == "tor":
+            tor = TorManager(self.home, socks_port=tor_port,
+                             project_root=self.project_root)
+            tor.start()
+            upstream = self._tor_upstream(profile, tor_port)
+        elif mode == "tor_then_proxy":
+            tor = TorManager(self.home, socks_port=tor_port,
+                             project_root=self.project_root)
+            tor.start()
+            upstream = self.resolve_upstream(profile)
+            upstream.via = self._tor_upstream(profile, tor_port)
+        elif mode == "proxy_then_tor":
+            import hashlib as _hashlib
+            digest = _hashlib.sha256(
+                profile.proxy_url.encode()).hexdigest()[:8]
+            tor_port = 10000 + (int(digest, 16) % 20000)
+            tor = TorManager(self.home, socks_port=tor_port,
+                             project_root=self.project_root,
+                             upstream_proxy=self.resolve_upstream(profile),
+                             data_subdir=f"tor-proxy-{digest}")
+            tor.start()
+            upstream = self._tor_upstream(profile, tor_port)
+        else:  # pragma: no cover - validate() guards
+            raise ValueError(f"unknown proxy_mode {mode!r}")
+        forwarder = ProxyForwarder(upstream, kill_switch=profile.kill_switch)
+        forwarder.start()
+        return forwarder, tor, tor_port
+
     def test_proxy(self, name: str, timeout: float = 10.0) -> dict:
         """Start the profile's forwarder (and tor if needed), look up the
         exit IP/geo through it, report latency. Used by GUI/CLI."""
@@ -374,19 +469,9 @@ class ProfileStore:
         profile = self.get(name)
         if profile.proxy_mode == "none":
             raise ValueError("profile has no proxy to test")
-        forwarder = None
-        tor = None
+        forwarder = tor = None
         try:
-            if profile.proxy_mode == "custom":
-                forwarder = ProxyForwarder(self.resolve_upstream(profile))
-            else:
-                tor = TorManager(self.home, socks_port=9050,
-                                 project_root=self.project_root)
-                tor.start()
-                user, password = profile_credentials(profile.name)
-                forwarder = ProxyForwarder(Upstream(
-                    "socks5", "127.0.0.1", 9050, user, password))
-            forwarder.start()
+            forwarder, tor, _port = self._start_forwarder(profile)
             started = _time.monotonic()
             geo = lookup_exit_geo(forwarder.port, timeout=timeout)
             latency_ms = round((_time.monotonic() - started) * 1000)
@@ -398,23 +483,170 @@ class ProfileStore:
             if tor:
                 tor.stop()
 
+    def kill_switch_gate(self, profile: Profile, forwarder_port: int,
+                         config: dict, geoip_enabled: bool = True,
+                         exit_lookup=None, direct_lookup=None) -> dict:
+        """Pre-flight leak gate. Returns a report dict; raises
+        RuntimeError (launch blocked) on hard failures:
+        * exit-IP lookup through the forwarder fails, or
+        * exit IP equals the direct (real) IP, or
+        * GeoIP timezone will not match the fingerprint timezone
+          (only possible when GeoIP alignment is disabled).
+        A failed DIRECT lookup is a warning, not a block: a machine
+        whose direct route is firewalled must not be locked out of
+        its proxied profiles. DNS-remote is verified by construction
+        (hostnames go to the proxy/Tor; the forwarder never resolves
+        locally) and recorded in the report.
+        """
+        from .geoip import lookup_direct_geo, lookup_exit_geo
+        exit_lookup = exit_lookup or lookup_exit_geo
+        direct_lookup = direct_lookup or lookup_direct_geo
+        report = {"profile": profile.name, "checks": [], "warnings": []}
+        try:
+            geo = exit_lookup(forwarder_port)
+        except Exception as exc:
+            raise RuntimeError(
+                f"kill switch: exit-IP check through the proxy failed "
+                f"({exc}); launch blocked. Fix the proxy/Tor or relaunch "
+                "with --force to override.") from exc
+        report["exit_ip"] = geo.ip
+        report["checks"].append(f"exit IP {geo.ip} via {profile.proxy_mode}")
+        try:
+            direct = direct_lookup()
+            report["direct_ip"] = direct.ip
+            if direct.ip and geo.ip and direct.ip == geo.ip:
+                raise RuntimeError(
+                    f"kill switch: exit IP {geo.ip} equals your real IP; "
+                    "the proxy is not hiding you. Launch blocked "
+                    "(--force overrides).")
+            report["checks"].append(f"real IP {direct.ip} differs from exit")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            report["warnings"].append(
+                f"direct-IP lookup failed ({exc}); distinctness unverified")
+        if geo.timezone:
+            if geoip_enabled:
+                report["checks"].append(
+                    f"timezone will align to {geo.timezone} ({geo.country})")
+            elif config.get("timezone") != geo.timezone:
+                raise RuntimeError(
+                    f"kill switch: fingerprint timezone "
+                    f"{config.get('timezone')} != exit timezone "
+                    f"{geo.timezone} and GeoIP alignment is disabled. "
+                    "Launch blocked (--force or enable GeoIP).")
+        report["checks"].append(
+            "DNS remote by construction (hostnames sent to proxy/Tor)")
+        report["geo"] = geo
+        return report
+
+    def stealth_score(self, name: str) -> dict:
+        """Live Stealth Score for a profile (see stealth.py)."""
+        import time as _time
+        from .geoip import GeoResult, apply_geo, lookup_direct_geo, lookup_exit_geo
+        from .stealth import compute_score
+        profile = self.get(name)
+        config = generate_fingerprint(profile.seed, profile.os_name,
+                                      profile.firefox_version)
+        config.pop("_meta", None)
+        exit_geo, latency_ms, direct_ip = None, None, ""
+        forwarder = tor = None
+        try:
+            if profile.proxy_mode != "none":
+                forwarder, tor, _ = self._start_forwarder(profile)
+                started = _time.monotonic()
+                try:
+                    exit_geo = lookup_exit_geo(forwarder.port)
+                    latency_ms = (_time.monotonic() - started) * 1000
+                    apply_geo(config, exit_geo)
+                except Exception:
+                    exit_geo = None
+            try:
+                direct = lookup_direct_geo()
+                direct_ip = direct.ip
+                if exit_geo is None and profile.proxy_mode == "none":
+                    exit_geo = direct
+            except Exception:
+                direct_ip = ""
+        finally:
+            if forwarder:
+                forwarder.stop()
+            if tor:
+                tor.stop()
+        user_js = self.browser_dir(name) / "user.js"
+        webrtc_off = True
+        if user_js.exists():
+            webrtc_off = "media.peerconnection.enabled" in user_js.read_text()
+        result = compute_score(proxy_mode=profile.proxy_mode,
+                               exit_geo=exit_geo, direct_ip=direct_ip,
+                               latency_ms=latency_ms, config=config,
+                               webrtc_disabled=webrtc_off)
+        result["profile"] = name
+        result["proxy_mode"] = profile.proxy_mode
+        return result
+
     def launch(self, name: str, extra_args: list[str] | None = None,
                detach: bool = False, on_started=None,
-               geoip: bool = True) -> subprocess.Popen:
+               geoip: bool = True, force: bool = False) -> subprocess.Popen:
         """Exec the Camoufox binary directly (no Playwright).
 
         Foreground by default: the launcher supervises the proxy forwarder /
         tor daemon for the browser's lifetime. detach=True is refused for
-        tor and custom-proxy profiles: both depend on helpers (tor daemon
-        and/or the local forwarder) owned by this process, and the finally
-        block below would kill them the moment launch() returned, leaving
-        the detached browser with a dead proxy. Detach is only safe for
+        proxied profiles: they depend on helpers (tor daemon and/or the
+        local forwarder) owned by this process, and the finally block
+        would kill them the moment launch() returned, leaving the
+        detached browser with a dead proxy. Detach is only safe for
         proxy_mode="none".
         on_started(proc), if given, runs immediately after the browser
         process starts (before waiting), e.g. to register hibernation.
+        Kill switch: proxied profiles with kill_switch=True run the
+        pre-flight leak gate before the browser opens (force=True /
+        --force overrides); mid-session the forwarder blocks outbound
+        (503) if the upstream drops instead of failing open.
         """
         profile = self.get(name)
-        if detach and profile.proxy_mode in ("custom", "tor"):
+        return self._launch_profile(
+            profile, self.browser_dir(name), extra_args=extra_args,
+            detach=detach, on_started=on_started, geoip=geoip, force=force)
+
+    def launch_burner(self, proxy_mode: str = "tor", proxy_url: str = "",
+                      os_name: str | None = None,
+                      extra_args: list[str] | None = None,
+                      force: bool = False) -> subprocess.Popen:
+        """One-click burner: fresh fingerprint seed, fresh Tor circuit
+        credentials (or chosen proxy), temporary profile directory,
+        never registered in profiles.json. On exit the temp directory
+        is overwritten best-effort and deleted (zero-trace)."""
+        import secrets as _secrets
+        import tempfile
+        if proxy_mode not in PROXY_MODES:
+            raise ValueError(f"proxy_mode must be one of {PROXY_MODES}")
+        name = f"burner-{_secrets.token_hex(4)}"
+        profile = Profile(name=name, seed=_secrets.token_hex(16),
+                          os_name=os_name, proxy_mode=proxy_mode,
+                          proxy_url=proxy_url, kill_switch=True)
+        if proxy_mode in ("custom",) + CHAIN_MODES and proxy_url:
+            # Plaintext only in memory / temp dir; never persisted.
+            profile.proxy_url = parse_proxy_input(proxy_url).to_url()
+        profile.validate()
+        tmp_root = Path(tempfile.mkdtemp(prefix="dost-burner-",
+                                         dir=str(self.home) if self.home.exists() else None))
+        browser = tmp_root / "browser"
+        browser.mkdir(parents=True)
+        self._seed_template(browser)
+        try:
+            return self._launch_profile(
+                profile, browser, extra_args=extra_args, detach=False,
+                geoip=True, force=force)
+        finally:
+            _shred_tree(tmp_root)
+
+    def _launch_profile(self, profile: Profile, browser_dir: Path,
+                        extra_args=None, detach: bool = False,
+                        on_started=None, geoip: bool = True,
+                        force: bool = False) -> subprocess.Popen:
+        name = profile.name
+        if detach and profile.proxy_mode in PROXIED_MODES:
             raise ValueError(
                 f"detach not supported for {profile.proxy_mode} proxy "
                 "(tor/forwarder must stay alive under launcher supervision)")
@@ -428,31 +660,40 @@ class ProfileStore:
 
         forwarder: ProxyForwarder | None = None
         tor: TorManager | None = None
-        tor_port = 9050
         try:
-            if profile.proxy_mode == "custom":
-                forwarder = ProxyForwarder(self.resolve_upstream(profile))
-                forwarder.start()
-            elif profile.proxy_mode == "tor":
-                tor = TorManager(self.home, socks_port=tor_port,
-                                 project_root=self.project_root)
-                tor.start()
-                user, password = profile_credentials(profile.name)
-                forwarder = ProxyForwarder(Upstream(
-                    "socks5", "127.0.0.1", tor_port, user, password))
-                forwarder.start()
+            forwarder, tor, tor_port = self._start_forwarder(profile)
             self._write_managed_prefs(
                 profile,
-                self._proxy_prefs(profile, forwarder.port if forwarder else None, tor_port))
+                self._proxy_prefs(profile, forwarder.port if forwarder else None, tor_port),
+                browser_dir=browser_dir)
 
             config = generate_fingerprint(profile.seed, profile.os_name,
                                           profile.firefox_version)
             config.pop("_meta", None)
-            if geoip and forwarder is not None and \
-                    os.environ.get("DOST_GEOIP", "1") != "0":
-                self._apply_geoip(profile, config, forwarder.port)
+            geoip_enabled = bool(geoip and forwarder is not None
+                                 and os.environ.get("DOST_GEOIP", "1") != "0")
+            gate_geo = None
+            if (profile.kill_switch and forwarder is not None and not force):
+                report = self.kill_switch_gate(
+                    profile, forwarder.port, config,
+                    geoip_enabled=geoip_enabled)
+                gate_geo = report.get("geo")
+                for warning in report["warnings"]:
+                    print(f"kill switch warning: {warning}", file=sys.stderr)
+            if geoip_enabled:
+                if gate_geo is not None:
+                    # Reuse the gate's lookup instead of a second one.
+                    from .geoip import apply_geo
+                    apply_geo(config, gate_geo)
+                    profile.geo_cache = gate_geo.to_dict()
+                    index = self._load_index()
+                    if profile.name in index:
+                        index[profile.name]["geo_cache"] = profile.geo_cache
+                        self._save_index(index)
+                else:
+                    self._apply_geoip(profile, config, forwarder.port)
             env = {**os.environ, **camou_config_env(config)}
-            cmd = [str(binary), "--profile", str(self.browser_dir(name)),
+            cmd = [str(binary), "--profile", str(browser_dir),
                    "--no-remote", *(extra_args or [])]
             # New session/process group on POSIX so hibernation can
             # SIGSTOP the whole browser tree (content/GPU children),
@@ -473,3 +714,26 @@ class ProfileStore:
                 forwarder.stop()
             if tor:
                 tor.stop()
+
+
+def _shred_tree(root: Path) -> None:
+    """Best-effort zero-trace delete: overwrite file contents once,
+    then remove the tree. Honest limit: on SSDs/copy-on-write
+    filesystems overwrite does not guarantee physical erasure; it
+    removes the data from the filesystem namespace and casual
+    recovery. Full-disk encryption is the real protection."""
+    root = Path(root)
+    if not root.exists():
+        return
+    for path in sorted(root.rglob("*"), reverse=True):
+        try:
+            if path.is_file() and not path.is_symlink():
+                size = path.stat().st_size
+                if 0 < size <= 64 * 1024 * 1024:
+                    with open(path, "r+b") as fh:
+                        fh.write(b"\x00" * size)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+        except OSError:
+            continue
+    shutil.rmtree(root, ignore_errors=True)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import time
 from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit
@@ -116,32 +117,97 @@ def offline_lookup(ip: str, db_path: str | None = None) -> GeoResult | None:
     return geo_from_country(country, timezone, ip, source="maxminddb")
 
 
+def _host_header(parts) -> str:
+    host = parts.hostname or ""
+    default = 443 if parts.scheme == "https" else 80
+    if parts.port and parts.port != default:
+        return f"{host}:{parts.port}"
+    return host
+
+
 def _fetch_through_forwarder(forwarder_port: int, endpoint: str,
                              timeout: float) -> dict:
+    """Fetch the IP-info JSON through the local forwarder.
+
+    http:// endpoints are sent as absolute-URI proxy requests.
+    https:// endpoints use CONNECT through the forwarder + TLS, so
+    the lookup itself is encrypted end-to-end (the proxy/Tor exit
+    sees only the endpoint hostname, not the query)."""
     parts = urlsplit(endpoint)
-    if parts.scheme != "http":
-        raise ValueError("geoip endpoint must be http:// (sent via forwarder)")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("geoip endpoint must be http:// or https://")
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
-    request = (f"GET {endpoint} HTTP/1.1\r\nHost: {parts.hostname}\r\n"
-               "Accept: application/json\r\nConnection: close\r\n\r\n")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     with socket.create_connection(("127.0.0.1", forwarder_port),
                                   timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall(request.encode())
-        data = b""
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            data += chunk
+        if parts.scheme == "https":
+            target = f"{parts.hostname}:{port}"
+            sock.sendall((f"CONNECT {target} HTTP/1.1\r\n"
+                          f"Host: {target}\r\nConnection: close\r\n\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                head += chunk
+            if b" 200" not in head.split(b"\r\n", 1)[0]:
+                raise ConnectionError(
+                    f"geoip CONNECT failed: {head.splitlines()[:1]}")
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(sock, server_hostname=parts.hostname) as tls:
+                tls.settimeout(timeout)
+                tls.sendall((f"GET {path} HTTP/1.1\r\n"
+                             f"Host: {_host_header(parts)}\r\n"
+                             "Accept: application/json\r\n"
+                             "Connection: close\r\n\r\n").encode())
+                data = b""
+                while True:
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+        else:
+            request = (f"GET {endpoint} HTTP/1.1\r\n"
+                       f"Host: {_host_header(parts)}\r\n"
+                       "Accept: application/json\r\nConnection: close\r\n\r\n")
+            sock.sendall(request.encode())
+            data = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
     if b" 200" not in head.split(b"\r\n", 1)[0]:
         raise ConnectionError(f"geoip endpoint replied: {head.splitlines()[0]!r}")
     if b"transfer-encoding: chunked" in head.lower():
         body = _decode_chunked(body)
     return json.loads(body.decode("utf-8", "replace"))
+
+
+def lookup_direct_geo(endpoint: str | None = None,
+                      timeout: float = 8.0, opener=None) -> GeoResult:
+    """Geo/IP lookup WITHOUT any proxy (the user's real exit IP).
+
+    Used by the kill-switch gate to prove the profile exit differs
+    from the real IP. Raises on failure; the gate treats a failed
+    direct lookup as a warning, not a block (documented), because a
+    machine whose direct route is firewalled should not be locked
+    out of its proxied profiles."""
+    endpoint = endpoint or os.environ.get("DOST_GEOIP_ENDPOINT", DEFAULT_ENDPOINT)
+    if opener is not None:
+        payload = opener(endpoint, timeout)
+    else:
+        import urllib.request
+        req = urllib.request.Request(
+            endpoint, headers={"Accept": "application/json",
+                               "User-Agent": "Dost-geoip"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    return parse_ip_api(payload)
 
 
 def _decode_chunked(data: bytes) -> bytes:

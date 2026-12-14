@@ -60,12 +60,37 @@ def _port_open(port: int) -> bool:
         return False
 
 
+def tor_proxy_args(upstream) -> list[str]:
+    """Tor config args to egress through a custom proxy BEFORE entering
+    Tor (proxy_then_tor chaining): the ISP/local network sees only the
+    proxy connection; the proxy sees a Tor entry connection. This is
+    done by Tor itself (--Socks5Proxy/--HTTPSProxy) because a remote
+    proxy cannot reach the local Tor daemon -- chaining at the
+    forwarder level in this direction is impossible."""
+    if upstream is None:
+        return []
+    if upstream.scheme == "socks5":
+        args = ["--Socks5Proxy", f"{upstream.host}:{upstream.port}"]
+        if upstream.username:
+            args += ["--Socks5ProxyUsername", upstream.username,
+                     "--Socks5ProxyPassword", upstream.password]
+        return args
+    args = ["--HTTPSProxy", f"{upstream.host}:{upstream.port}"]
+    if upstream.username:
+        args += ["--HTTPSProxyAuthenticator",
+                 f"{upstream.username}:{upstream.password}"]
+    return args
+
+
 class TorManager:
     def __init__(self, data_dir: Path, socks_port: int = 9050,
-                 project_root: Path | None = None):
+                 project_root: Path | None = None, upstream_proxy=None,
+                 data_subdir: str = "tor"):
         self.data_dir = Path(data_dir)
         self.socks_port = socks_port
         self.project_root = project_root
+        self.upstream_proxy = upstream_proxy
+        self.data_subdir = data_subdir
         self.process: subprocess.Popen | None = None
         self.log_path = self.data_dir / "tor.log"
 
@@ -86,7 +111,7 @@ class TorManager:
             binary = str(download_tor(self.data_dir))
         if not binary:
             raise RuntimeError(INSTALL_HINT)
-        tor_data = self.data_dir / "tor"
+        tor_data = self.data_dir / self.data_subdir
         tor_data.mkdir(parents=True, exist_ok=True)
         self.log_path = self.data_dir / "tor.log"
         log_file = open(self.log_path, "ab")
@@ -94,6 +119,7 @@ class TorManager:
             self.process = subprocess.Popen(
                 [binary, "--SocksPort", f"{self.socks_port} IsolateSOCKSAuth",
                  "--DataDirectory", str(tor_data),
+                 *tor_proxy_args(self.upstream_proxy),
                  "--Log", "notice stderr"],
                 stdout=log_file, stderr=log_file)
         finally:
