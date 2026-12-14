@@ -12,6 +12,7 @@ subresources, or first-party isolation. For high-risk use, use Tor Browser.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import socket
 import subprocess
@@ -19,22 +20,28 @@ import time
 from pathlib import Path
 
 INSTALL_HINT = (
-    "tor binary not found. Install it (Debian/Ubuntu: `sudo apt install tor`, "
-    "macOS: `brew install tor`, Windows: Tor Expert Bundle from torproject.org) "
-    "or place a tor binary at ./engine/tor/ next to this project. "
-    "This project does not bundle or download tor."
+    "tor binary not found. Run `dost setup` to download a checksum-verified "
+    "Tor Expert Bundle into ~/.dost/tor-bundle, install tor yourself "
+    "(Debian/Ubuntu: `sudo apt install tor`, macOS: `brew install tor`), "
+    "or place a tor binary at ./engine/tor/ next to this project."
 )
 
 
-def find_tor(project_root: Path | None = None) -> str | None:
+def find_tor(project_root: Path | None = None,
+             home: Path | None = None) -> str | None:
     found = shutil.which("tor")
     if found:
         return found
+    candidates = []
+    if home:
+        candidates += [Path(home) / "tor-bundle" / "tor" / "tor",
+                       Path(home) / "tor-bundle" / "tor" / "tor.exe"]
     if project_root:
-        for candidate in (project_root / "engine" / "tor" / "tor",
-                          project_root / "engine" / "tor" / "tor.exe"):
-            if candidate.exists():
-                return str(candidate)
+        candidates += [project_root / "engine" / "tor" / "tor",
+                       project_root / "engine" / "tor" / "tor.exe"]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
     return None
 
 
@@ -63,7 +70,7 @@ class TorManager:
         self.log_path = self.data_dir / "tor.log"
 
     def status(self) -> dict:
-        return {"binary": find_tor(self.project_root),
+        return {"binary": find_tor(self.project_root, self.data_dir),
                 "socks_port": self.socks_port,
                 "listening": _port_open(self.socks_port),
                 "managed_pid": self.process.pid if self.process and self.process.poll() is None else None}
@@ -71,7 +78,12 @@ class TorManager:
     def start(self, timeout: float = 60.0) -> dict:
         if _port_open(self.socks_port):
             return {**self.status(), "note": "already listening (not started by us)"}
-        binary = find_tor(self.project_root)
+        binary = find_tor(self.project_root, self.data_dir)
+        if not binary and os.environ.get("DOST_AUTO_SETUP", "1") != "0":
+            # First tor use: fetch the verified Expert Bundle instead of
+            # dead-ending (zero-setup). DOST_AUTO_SETUP=0 disables.
+            from .setup import download_tor
+            binary = str(download_tor(self.data_dir))
         if not binary:
             raise RuntimeError(INSTALL_HINT)
         tor_data = self.data_dir / "tor"

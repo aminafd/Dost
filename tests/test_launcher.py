@@ -208,7 +208,7 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(up.username, "user@corp")
         self.assertEqual(up.password, "p:ss%")
 
-    def test_http_connection_close_injected(self):
+    def test_http_keepalive_auth_injected(self):
         helper = ProxyForwarderTests()
         upstream_port, received = helper._dummy_upstream()
         forwarder = ProxyForwarder(
@@ -219,8 +219,10 @@ class ReviewFixTests(unittest.TestCase):
                 client.sendall(b"GET http://example.com/ HTTP/1.1\r\n"
                                b"Host: example.com\r\nConnection: keep-alive\r\n\r\n")
                 self.assertIn(b"200 OK", client.recv(4096))
-            self.assertIn("Connection: close", received["head"])
-            self.assertNotIn("keep-alive", received["head"])
+            # v0.2 keep-alive: auth injected, keep-alive honoured (the
+            # old forced Connection: close is gone).
+            self.assertIn("Proxy-Authorization: Basic", received["head"])
+            self.assertIn("Connection: keep-alive", received["head"])
         finally:
             forwarder.stop()
 
@@ -343,7 +345,7 @@ class ReviewFixTests(unittest.TestCase):
             mgr = TorManager(Path(tmp), socks_port=19051)
             import launcher.tor_manager as tm
             real_find = tm.find_tor
-            tm.find_tor = lambda root=None: str(fake)
+            tm.find_tor = lambda root=None, home=None: str(fake)
             try:
                 with self.assertRaises(RuntimeError) as ctx:
                     mgr.start(timeout=1.0)

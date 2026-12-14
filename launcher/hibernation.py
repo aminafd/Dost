@@ -1,11 +1,14 @@
-"""Idle-profile hibernation (POSIX SIGSTOP/SIGCONT).
+"""Idle-profile hibernation (POSIX SIGSTOP/SIGCONT, Windows NtSuspendProcess).
 
 Limits, honestly: "idle" here means "no launcher interaction recorded for
 N seconds" (launch/resume timestamps in a registry file), NOT real window
 focus or CPU activity -- the launcher cannot see inside the browser.
-Suspending a browser with SIGSTOP freezes it mid-state; some sites and
-timers will notice the time jump on resume. Windows has no SIGSTOP
-equivalent in stdlib, so suspend is POSIX-only there it raises.
+Suspending a browser freezes it mid-state; some sites and timers will
+notice the time jump on resume. Windows parity (v0.2) uses ctypes:
+Toolhelp32 snapshot to enumerate the process tree, then
+NtSuspendProcess/NtResumeProcess (ntdll) per process. Job Objects are
+future work. NtSuspendProcess is undocumented but long-stable; if it
+fails, suspend raises rather than pretending.
 """
 from __future__ import annotations
 
@@ -14,6 +17,88 @@ import os
 import signal
 import time
 from pathlib import Path
+
+
+def process_tree_pids(root_pid: int, snapshot: list[tuple[int, int]]) -> list[int]:
+    """All PIDs in root's tree (root first) from (pid, ppid) pairs.
+    Pure function so the Windows tree logic is unit-testable anywhere."""
+    children: dict[int, list[int]] = {}
+    for pid, ppid in snapshot:
+        children.setdefault(ppid, []).append(pid)
+    order, queue, seen = [], [root_pid], set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        queue.extend(children.get(pid, []))
+    return order
+
+
+def _windows_snapshot() -> list[tuple[int, int]]:
+    """(pid, ppid) for every process via Toolhelp32 (Windows only)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_char * 260)]
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap == -1:
+        raise RuntimeError("CreateToolhelp32Snapshot failed")
+    pairs = []
+    try:
+        entry = PROCESSENTRY32()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        ok = kernel32.Process32First(snap, ctypes.byref(entry))
+        while ok:
+            pairs.append((entry.th32ProcessID, entry.th32ParentProcessID))
+            ok = kernel32.Process32Next(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    return pairs
+
+
+def _windows_suspend_tree(root_pid: int, resume: bool = False,
+                          snapshot=None, suspend_one=None) -> list[int]:
+    """Suspend/resume root + descendants. snapshot/suspend_one are
+    injectable for tests; defaults use ctypes NtSuspend/NtResumeProcess."""
+    pids = process_tree_pids(root_pid, snapshot if snapshot is not None
+                             else _windows_snapshot())
+    # Suspend children first, resume root first, so nothing spawns into
+    # a half-frozen tree.
+    ordered = pids if resume else list(reversed(pids))
+    if suspend_one is None:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        ntdll = ctypes.windll.ntdll  # type: ignore[attr-defined]
+        action = ntdll.NtResumeProcess if resume else ntdll.NtSuspendProcess
+
+        def suspend_one(pid: int) -> None:
+            handle = kernel32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+            if not handle:
+                raise RuntimeError(f"OpenProcess failed for pid {pid}")
+            try:
+                status = action(handle)
+                if status != 0:
+                    raise RuntimeError(
+                        f"Nt{'Resume' if resume else 'Suspend'}Process "
+                        f"failed for pid {pid} (status {status:#x})")
+            finally:
+                kernel32.CloseHandle(handle)
+    for pid in ordered:
+        suspend_one(pid)
+    return pids
 
 
 class HibernationManager:
@@ -60,8 +145,8 @@ class HibernationManager:
         # content/GPU children must freeze too, not just the main PID.
         # Only killpg when the browser is its group leader, so we can
         # never signal Dost's own group by mistake. Windows has no
-        # SIGSTOP/killpg in stdlib (Job Objects would be needed);
-        # suspend/resume raise there, close falls back to os.kill.
+        # SIGSTOP/killpg; Windows uses NtSuspendProcess tree suspend
+        # (see _windows_suspend_tree), close falls back to os.kill.
         if hasattr(os, "killpg") and hasattr(os, "getpgid"):
             try:
                 pgid = os.getpgid(pid)
@@ -73,21 +158,33 @@ class HibernationManager:
         os.kill(pid, sig)
 
     def suspend(self, name: str) -> None:
-        if not hasattr(signal, "SIGSTOP"):
-            raise RuntimeError("suspend is POSIX-only (no SIGSTOP on this platform)")
-        self._signal(name, signal.SIGSTOP)
+        if os.name == "nt":
+            self._windows(name, resume=False)
+        elif hasattr(signal, "SIGSTOP"):
+            self._signal(name, signal.SIGSTOP)
+        else:
+            raise RuntimeError("suspend not supported on this platform")
         data = self._load()
         data[name]["suspended"] = True
         self._save(data)
 
     def resume(self, name: str) -> None:
-        if not hasattr(signal, "SIGCONT"):
-            raise RuntimeError("resume is POSIX-only (no SIGCONT on this platform)")
-        self._signal(name, signal.SIGCONT)
+        if os.name == "nt":
+            self._windows(name, resume=True)
+        elif hasattr(signal, "SIGCONT"):
+            self._signal(name, signal.SIGCONT)
+        else:
+            raise RuntimeError("resume not supported on this platform")
         data = self._load()
         data[name]["suspended"] = False
         data[name]["last_active"] = time.time()
         self._save(data)
+
+    def _windows(self, name: str, resume: bool) -> None:
+        data = self._load()
+        if name not in data:
+            raise KeyError(f"profile not registered as running: {name}")
+        _windows_suspend_tree(data[name]["pid"], resume=resume)
 
     def close(self, name: str) -> None:
         self._signal(name, signal.SIGTERM)

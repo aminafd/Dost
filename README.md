@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.1.1, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.2.0, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -22,15 +22,18 @@ directly with `--profile` and a `CAMOU_CONFIG` environment.
 ```
 dost/
 ├── launcher/                  # Python 3.10+, stdlib only
-│   ├── cli.py                 # init / profile / tor / doctor / vault / gui
-│   ├── profiles.py            # isolated profiles, template seeding, launch
+│   ├── cli.py                 # setup / profile / cookies / tor / doctor / vault / gui
+│   ├── profiles.py            # isolated profiles, tags/notes, clone, launch
 │   ├── fingerprint.py         # deterministic CAMOU_CONFIG from a seed
-│   ├── engine.py              # locate Camoufox binary (never downloads it)
-│   ├── proxy_router.py        # local forwarder, silent proxy auth
+│   ├── geoip.py               # exit-IP timezone/locale auto-match
+│   ├── engine.py              # locate Camoufox binary
+│   ├── setup.py               # zero-setup: engine fetch, policies, verified Tor
+│   ├── proxy_router.py        # local forwarder, silent auth, HTTP/1.1 keep-alive
 │   ├── tor_manager.py         # spawn/monitor tor, per-profile circuits
-│   ├── vault.py               # encrypted profile-metadata store
-│   ├── hibernation.py         # SIGSTOP/SIGCONT idle profiles (POSIX)
-│   └── gui.py                 # minimal tkinter profile picker
+│   ├── vault.py               # encrypted store (proxy credentials live here)
+│   ├── cookies.py             # cookie import/export (JSON + Netscape)
+│   ├── hibernation.py         # suspend/resume profile trees (POSIX + Windows)
+│   └── gui.py                 # tkinter dashboard (stdlib only)
 ├── profile_template/
 │   ├── user.js                # leak prevention, telemetry off, vertical tabs
 │   └── chrome/userChrome.css  # compact dark UI
@@ -43,27 +46,28 @@ Data lives in `~/.dost/` (override with `$DOST_HOME` or
 `--home`): profile metadata, per-profile Firefox directories, tor data,
 vault file. Nothing personal is stored in this repo.
 
-## Install
+## Install (zero-setup)
 
-Requirements: Python 3.10+. The browser and tor are **not bundled**:
+Requirements: Python 3.10+ (or the release .exe on Windows). One command
+fetches everything from official sources:
 
 ```bash
-# 1. Camoufox browser (official pip package fetches the paired build)
-pip install -U "camoufox[geoip]"
-python3 -m camoufox fetch
-
-# 2. Optional but recommended: real AES-256-GCM for the vault
-pip install cryptography
-
-# 3. Optional: Tor (Debian/Ubuntu shown; macOS: brew install tor)
-sudo apt install tor
+python3 -m launcher setup
 ```
 
-Then clone this repo and run the launcher from its root. Optionally copy
-`distribution/policies.json` into a `distribution/` folder **next to the
-Camoufox binary** (Firefox enterprise-policy location) to force-install
-uBlock Origin and disable telemetry/updates — verify at `about:policies`.
-The launcher does not modify your browser install directory for you.
+That pip-installs `camoufox[geoip]`, fetches the paired Camoufox build,
+copies `distribution/policies.json` next to the engine binary (Firefox
+enterprise-policy location; force-installs uBlock Origin, disables
+telemetry/updates — verify at `about:policies`), and downloads a pinned
+Tor Expert Bundle into `~/.dost/tor-bundle`, verifying its SHA256
+against Tor Project's `sha256sums-signed-build.txt` over HTTPS before
+extracting. The GUI offers the same setup on first run, and first
+launch / first Tor use auto-fetch what's missing (`DOST_AUTO_SETUP=0`
+disables all of this). The browser and Tor are downloaded, **not
+bundled** in this repo or the exe.
+
+Optional but recommended: `pip install cryptography` for real
+AES-256-GCM vault encryption.
 
 ## Quickstart
 
@@ -72,17 +76,41 @@ python3 -m launcher init
 python3 -m launcher doctor                       # check binary/tor/profiles
 python3 -m launcher profile create work --proxy tor
 python3 -m launcher profile create personal --os windows
+export DOST_VAULT_PASSPHRASE="your passphrase"   # encrypts proxy credentials
 python3 -m launcher profile create shop --proxy custom \
-    --proxy-url "http://user:pass@proxy.example.com:8080"
+    --proxy-url "proxy.example.com:8080:user:pass" --tags ads,eu --notes main
 python3 -m launcher profile list
+python3 -m launcher profile test shop            # exit IP/country/latency
+python3 -m launcher profile clone shop shop2 --copy-session
+python3 -m launcher cookies export shop --output cookies.json
+python3 -m launcher cookies import shop2 --input cookies.json
 python3 -m launcher profile fingerprint work     # show generated identity
 python3 -m launcher profile launch work          # foreground; Ctrl+C stops
-python3 -m launcher gui                          # minimal tkinter picker
+python3 -m launcher gui                          # dashboard
 python3 -m launcher vault export                 # encrypted metadata backup
 ```
 
 Launch is foreground by default: the launcher supervises the proxy
 forwarder / tor daemon for the browser's lifetime and cleans up on exit.
+
+## Why Dost (vs subscription profile browsers)
+
+Tools like 1Browser, GoLogin and AdsPower are capable, but typically
+closed-source, cloud-synced and subscription-gated, with free tiers
+limiting profile counts. Dost takes the opposite position:
+
+| | Dost | Typical subscription tools |
+|---|---|---|
+| Source | 100% open-source (MIT) | Closed-source |
+| Data location | Local only, in `~/.dost` | Cloud-synced accounts |
+| Encryption | Your own vault passphrase; proxy credentials encrypted at rest | Vendor-managed |
+| Profiles | Unlimited, free | Tiered by plan |
+| Tor isolation | Built in, free, per-profile circuits | Usually absent |
+| Cost | Free | Subscription |
+
+The trade-off is honest: Dost is unaudited, has no cloud sync/team
+features, and its fingerprint set is smaller than commercial statistical
+generators. If you need those, a commercial tool may fit better.
 
 ## Feature status (blueprint → reality)
 
@@ -91,12 +119,15 @@ forwarder / tor daemon for the browser's lifetime and cleans up on exit.
 | Isolated profiles, deterministic fingerprints | **Implemented** — per-profile dir + seeded `CAMOU_CONFIG_1..N` (OS, UA/platform, WebGL pair, screen, locale/timezone, fonts, canvas/audio seeds). Small hand-built identity set, *not* a statistical fingerprint model like Camoufox's fpgen. |
 | Per-profile Tor circuits (`IsolateSOCKSAuth`) | **Implemented** — one local tor; the local forwarder presents stable per-profile SOCKS5 credentials to Tor (browser → forwarder → Tor), so isolation does not depend on Firefox SOCKS-auth prefs. |
 | Zero IP/DNS/WebRTC leaks | **Partial** — `socks_remote_dns=true`, WebRTC disabled, DNS prefetch/predictor off in `user.js`. Not independently leak-tested; verify yourself (e.g. dnsleaktest, browserleaks) before relying on it. |
-| Silent custom-proxy authentication | **Implemented** — local loopback forwarder injects `Proxy-Authorization` (HTTP upstream) or does SOCKS5 user/pass auth (SOCKS5 upstream), handles CONNECT. HTTP/1.1 only. |
-| uBlock Origin built-in | **Partial** — `policies.json` force-installs it from addons.mozilla.org, but you must place the file next to the binary yourself; nothing is vendored. |
+| Silent custom-proxy authentication | **Implemented** — local loopback forwarder injects `Proxy-Authorization` (HTTP upstream) or does SOCKS5 user/pass auth (SOCKS5 upstream), handles CONNECT, HTTP/1.1 keep-alive with auth re-injected on every request. Paste formats: URL or `host:port:user:pass`. |
+| uBlock Origin built-in | **Implemented via setup** — `dost setup` copies `policies.json` next to the engine; it force-installs uBlock Origin from addons.mozilla.org. Nothing is vendored. |
 | Vertical tabs, workspaces, clean UI | **Partial** — `sidebar.verticalTabs` + compact dark `userChrome.css`. No workspaces implementation beyond Firefox's own. |
-| Low RAM / hibernation | **Partial** — `browser.tabs.unloadOnLowMemory` set; SIGSTOP/SIGCONT suspend of idle profiles (POSIX only, idle = launcher inactivity, not real focus). No disk-snapshot hibernation. |
-| Encrypted vault | **Partial** — AES-256-GCM + scrypt when `cryptography` is installed; otherwise an unaudited stdlib fallback (HMAC-SHA256-CTR + encrypt-then-MAC) with a loud warning. Encrypts profile *metadata* only, not profile directories. |
-| Desktop GUI (Tauri/PySide) | **Roadmap** — v0.1 has CLI + minimal tkinter picker. |
+| Low RAM / hibernation | **Partial** — `browser.tabs.unloadOnLowMemory` set; suspend/resume of the whole browser process tree: SIGSTOP/SIGCONT process groups on POSIX, NtSuspendProcess tree suspend on Windows (idle = launcher inactivity, not real focus). No disk-snapshot hibernation; Job Objects are future work. |
+| Encrypted vault | **Implemented for credentials** — custom-proxy usernames/passwords are stored only in the encrypted vault when a passphrase is set (`DOST_VAULT_PASSPHRASE` or GUI unlock); legacy plaintext migrates on first unlocked load. AES-256-GCM + scrypt when `cryptography` is installed; otherwise an unaudited stdlib fallback with a loud warning. Profile directories themselves are not encrypted. |
+| Desktop GUI | **Implemented (tkinter dashboard)** — profile table with tags/notes, create/edit/clone/delete dialogs, paste-proxy field, Test Proxy (exit IP/country/latency), Check Leak (exit IP + in-browser leak-test page; DNS/WebRTC can only be fully judged inside the browser). Stdlib only, no CustomTkinter/PySide dependency. |
+| GeoIP auto-match | **Implemented** — before launch, exit IP/country/timezone are looked up through the profile's own forwarder and timezone/locale/Accept-Language are aligned for that launch (cached per profile). Lookup failure never blocks launch. Endpoint configurable (`DOST_GEOIP_ENDPOINT`); offline MaxMind DB preferred when `maxminddb` + `DOST_GEOIP_DB` are present. |
+| Cookie/session tools | **Implemented** — clone profiles (fresh seed, optional cookies/session copy), cookie export/import JSON + Netscape via `cookies.sqlite` (browser must be closed for import). |
+| Zero-setup | **Implemented** — `dost setup` / GUI first-run / first-launch auto-fetch: engine, policies, pinned checksum-verified Tor Expert Bundle. |
 
 ## How Camoufox launching works here (verified facts)
 
@@ -138,11 +169,11 @@ engine version (`--os`/profile
   rely on your OS/disk encryption. Stdlib-fallback crypto is unaudited;
   install `cryptography`. The vault file is written `0o600` on POSIX
   (best-effort on Windows).
-- **Plaintext proxy credentials.** Custom-proxy URLs (including any
-  password) are stored in plaintext in `~/.dost/profiles.json` — the CLI
-  warns when you create such a profile. `dost vault export` writes an
-  encrypted copy, but the live profiles.json remains plaintext in v0.1.x;
-  protect `~/.dost` with disk encryption and OS account security.
+- **Proxy credentials need a passphrase to be encrypted.** With
+  `DOST_VAULT_PASSPHRASE` set (or GUI vault unlock), credentials live
+  only in the encrypted vault and legacy plaintext migrates
+  automatically. Without a passphrase they remain plaintext in
+  `profiles.json` and Dost warns loudly — set a passphrase.
 - **Proxy forwarder** is a loopback convenience, HTTP/1.1 only; do not
   expose it beyond 127.0.0.1.
 - **Updates are disabled by policy template** (`DisableAppUpdate`) so the
@@ -151,17 +182,17 @@ engine version (`--os`/profile
 
 ## Roadmap
 
-From an external review of v0.1.0 (thanks — the critical bugs it found are
-fixed in v0.1.1):
+v0.2.0 implemented the competitive-review list: dashboard GUI, encrypted
+proxy credentials, GeoIP auto-match, Windows hibernation, keep-alive
+relay, zero-setup, cookie/clone tools. Remaining:
 
-- GeoIP-aligned timezone/locale matching the active proxy exit IP, and
-  Camoufox statistical fingerprint generation (fpgen) instead of the
+- Camoufox statistical fingerprint generation (fpgen) instead of the
   small hand-built identity pool.
-- Dashboard GUI (proxy editing, hibernation toggles) beyond the minimal
-  tkinter picker; Tauri/PySide still under consideration.
-- Built-in IP/DNS/WebRTC leak check.
-- Windows hibernation via Job Objects (suspend/resume are POSIX-only;
-  `profile suspend`/`resume` CLI commands exist for POSIX).
+- Windows Job Objects for hibernation (NtSuspendProcess tree suspend
+  ships now); GUI hibernation toggles.
+- GPG verification of the Tor sums file (HTTPS + pinned version +
+  SHA256 ships now).
+- Bulk proxy import (one profile per line) in the GUI.
 
 ## Legal / ethical use
 

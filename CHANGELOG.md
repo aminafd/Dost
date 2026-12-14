@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.2.0 - 2026-12-14
+
+Competitive release (vs 1Browser/GoLogin/AdsPower review): UX, GeoIP,
+Windows parity, zero-setup. Stdlib-only core kept; optional deps
+(`cryptography`, `maxminddb`) degrade gracefully.
+
+- GUI dashboard (tkinter): profile table with proxy/tags/notes,
+  create/edit/delete/clone dialogs, paste-proxy field
+  (`host:port:user:pass` and URL forms, parser shared with CLI),
+  Test Proxy (exit IP/country/latency), Check Leak (exit IP + offer to
+  open in-browser leak-test page; DNS/WebRTC judged in-browser),
+  vault unlock, first-run setup prompt. Launch cleanup guarantees kept.
+- Encrypted proxy credentials: usernames/passwords move out of
+  plaintext profiles.json into the vault when a passphrase is available
+  (`DOST_VAULT_PASSPHRASE` / GUI unlock); legacy plaintext migrates on
+  first unlocked load; without a passphrase profiles keep working with
+  a loud warning.
+- GeoIP auto-match (`launcher/geoip.py`): exit IP/country/timezone via
+  the profile's own forwarder before launch; timezone/locale/
+  Accept-Language aligned per launch, cached per profile; failure never
+  blocks launch. Configurable endpoint; offline MaxMind preferred when
+  available. `--no-geoip` / `DOST_GEOIP=0` disables.
+- Windows hibernation parity: Toolhelp32 process-tree enumeration +
+  NtSuspendProcess/NtResumeProcess via ctypes; POSIX killpg unchanged.
+  Job Objects remain future work.
+- Keep-alive relay: HTTP/1.1 persistent connections parsed/framed per
+  request (Content-Length + chunked), Proxy-Authorization re-injected
+  on EVERY request, Connection: close honoured from either side,
+  ambiguous framing falls back to close-relay. CONNECT unchanged.
+- Zero-setup (`dost setup`, GUI first-run, first-launch/first-Tor
+  auto-fetch; `DOST_AUTO_SETUP=0` disables): pip camoufox[geoip] +
+  fetch, policies.json copied next to engine, pinned Tor Expert Bundle
+  16.0.4 downloaded to ~/.dost/tor-bundle with SHA256 verified against
+  Tor Project's signed-build sums over HTTPS (no GPG verification).
+- Cookie/session tools: profile clone (fresh seed, tags/notes/proxy,
+  optional cookies/session copy), cookie export/import JSON + Netscape
+  via cookies.sqlite (browser closed for import).
+- Tags/notes on profiles; CLI `profile edit/clone/test`, `cookies`,
+  `setup`.
+- Tests: 52 (was 28).
+
 ## v0.1.1 - 2026-12-14
 
 Bug-fix release from an external review of v0.1.0 (all claims verified
