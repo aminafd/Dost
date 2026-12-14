@@ -15,7 +15,8 @@ import os
 import platform
 from pathlib import Path
 
-_NAMES = ("camoufox-bin", "camoufox", "camoufox.exe")
+_NAMES = ("camoucat-bin", "camoucat", "camoucat.exe",
+          "camoufox-bin", "camoufox", "camoufox.exe")
 INSTALL_HINT = (
     "Camoufox browser binary not found. Install it with:\n"
     '  pip install -U "camoufox[geoip]"\n'
@@ -34,34 +35,38 @@ def _search(root: Path) -> Path | None:
         direct = root / name
         if direct.is_file():
             return direct
-    for name in _NAMES:
-        for hit in sorted(root.rglob(name)):
-            if hit.is_file():
-                return hit
+    hits = [h for name in _NAMES for h in root.rglob(name) if h.is_file()]
+    if hits:  # newest install wins (multiple browser versions cached)
+        return max(hits, key=lambda h: h.stat().st_mtime)
     return None
 
 
 def cache_dirs() -> list[Path]:
     home = Path.home()
     system = platform.system()
+    # Camoufox was renamed Camoucat (cache ~/.cache/camoucat, binary
+    # camoucat-bin); search both names, new first.
     if system == "Darwin":
-        return [home / "Library" / "Caches" / "camoufox"]
+        base = home / "Library" / "Caches"
+        return [base / "camoucat", base / "camoufox"]
     if system == "Windows":
         local = os.environ.get("LOCALAPPDATA")
-        return [Path(local) / "camoufox"] if local else []
+        return [Path(local) / n for n in ("camoucat", "camoufox")] if local else []
     xdg = os.environ.get("XDG_CACHE_HOME")
-    return [Path(xdg) / "camoufox" if xdg else home / ".cache" / "camoufox"]
+    base = Path(xdg) if xdg else home / ".cache"
+    return [base / "camoucat", base / "camoufox"]
 
 
 def find_camoufox(project_root: Path | None = None) -> Path | None:
-    for var in ("CAMOUFOX_PATH", "CAMOUFOX_EXECUTABLE_PATH"):
+    for var in ("CAMOUCAT_PATH", "CAMOUFOX_PATH", "CAMOUFOX_EXECUTABLE_PATH"):
         value = os.environ.get(var)
         if value:
             hit = _search(Path(value).expanduser())
             if hit:
                 return hit
     if project_root:
-        hit = _search(Path(project_root) / "engine" / "camoufox")
+        hit = (_search(Path(project_root) / "engine" / "camoucat")
+               or _search(Path(project_root) / "engine" / "camoufox"))
         if hit:
             return hit
     for cache in cache_dirs():

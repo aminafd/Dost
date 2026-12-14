@@ -640,3 +640,19 @@ class MinorFixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EngineDiscoveryTests(unittest.TestCase):
+    def test_camoucat_cache_and_newest_wins(self):
+        from launcher import engine as engine_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "camoucat/browsers/official/158/camoucat-bin"
+            new = Path(tmp) / "camoucat/browsers/official/159/camoucat-bin"
+            for p in (old, new):
+                p.parent.mkdir(parents=True)
+                p.write_text("x")
+            os.utime(old, (1000, 1000)); os.utime(new, (2000, 2000))
+            with mock.patch.object(engine_mod, "cache_dirs",
+                                   return_value=[Path(tmp) / "camoucat"]), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(engine_mod.find_camoufox(), new)
