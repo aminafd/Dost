@@ -1,0 +1,99 @@
+"""Spawn and monitor a local Tor daemon.
+
+Per-profile circuit isolation: Tor's IsolateSOCKSAuth gives each distinct
+SOCKS username/password pair its own circuit (and usually exit IP). Each
+profile gets a stable dummy credential pair, so profiles do not share
+circuits through the one local daemon.
+
+Honesty note: this is NOT Tor Browser. Camoufox + Tor SOCKS does not give
+Tor Browser's fingerprinting uniformity, stream isolation for all
+subresources, or first-party isolation. For high-risk use, use Tor Browser.
+"""
+from __future__ import annotations
+
+import hashlib
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+INSTALL_HINT = (
+    "tor binary not found. Install it (Debian/Ubuntu: `sudo apt install tor`, "
+    "macOS: `brew install tor`, Windows: Tor Expert Bundle from torproject.org) "
+    "or place a tor binary at ./engine/tor/ next to this project. "
+    "This project does not bundle or download tor."
+)
+
+
+def find_tor(project_root: Path | None = None) -> str | None:
+    found = shutil.which("tor")
+    if found:
+        return found
+    if project_root:
+        for candidate in (project_root / "engine" / "tor" / "tor",
+                          project_root / "engine" / "tor" / "tor.exe"):
+            if candidate.exists():
+                return str(candidate)
+    return None
+
+
+def profile_credentials(profile_name: str) -> tuple[str, str]:
+    """Stable dummy SOCKS credentials; distinct per profile => distinct
+    Tor circuit under IsolateSOCKSAuth."""
+    digest = hashlib.sha256(f"tor-isolate:{profile_name}".encode()).hexdigest()
+    return f"profile-{profile_name}", digest[:24]
+
+
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+class TorManager:
+    def __init__(self, data_dir: Path, socks_port: int = 9050,
+                 project_root: Path | None = None):
+        self.data_dir = Path(data_dir)
+        self.socks_port = socks_port
+        self.project_root = project_root
+        self.process: subprocess.Popen | None = None
+
+    def status(self) -> dict:
+        return {"binary": find_tor(self.project_root),
+                "socks_port": self.socks_port,
+                "listening": _port_open(self.socks_port),
+                "managed_pid": self.process.pid if self.process and self.process.poll() is None else None}
+
+    def start(self, timeout: float = 60.0) -> dict:
+        if _port_open(self.socks_port):
+            return {**self.status(), "note": "already listening (not started by us)"}
+        binary = find_tor(self.project_root)
+        if not binary:
+            raise RuntimeError(INSTALL_HINT)
+        tor_data = self.data_dir / "tor"
+        tor_data.mkdir(parents=True, exist_ok=True)
+        self.process = subprocess.Popen(
+            [binary, "--SocksPort", f"{self.socks_port} IsolateSOCKSAuth",
+             "--DataDirectory", str(tor_data),
+             "--Log", "notice stderr"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if _port_open(self.socks_port):
+                return self.status()
+            if self.process.poll() is not None:
+                raise RuntimeError(f"tor exited early with code {self.process.returncode}")
+            time.sleep(0.5)
+        raise RuntimeError("tor did not open its SOCKS port in time; check network/firewall")
+
+    def stop(self) -> None:
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        self.process = None

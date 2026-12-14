@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+# user data / secrets - never commit
+profiles/
+profiles.json
+vault.json
+running.json
+tor/
+*.db
+# browser / tor binaries - never bundle
+engine/camoufox/
+engine/tor/
+*.exe
+camoufox-bin

@@ -1,0 +1,26 @@
+{
+    "policies": {
+        "AppAutoUpdate": false,
+        "BackgroundAppUpdate": false,
+        "DisableAppUpdate": true,
+        "DisableFeedbackCommands": true,
+        "DisableFirefoxStudies": true,
+        "DisablePocket": true,
+        "DisableTelemetry": true,
+        "DontCheckDefaultBrowser": true,
+        "EnableTrackingProtection": {
+            "Cryptomining": true,
+            "Fingerprinting": true,
+            "Locked": false,
+            "Value": true
+        },
+        "ExtensionSettings": {
+            "uBlock0@raymondhill.net": {
+                "install_url": "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi",
+                "installation_mode": "force_installed"
+            }
+        },
+        "OverrideFirstRunPage": "",
+        "OverridePostUpdatePage": ""
+    }
+}

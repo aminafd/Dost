@@ -1,0 +1,44 @@
+/* Dost - compact dark UI.
+   Requires toolkit.legacyUserProfileCustomizations.stylesheets=true
+   (set in user.js). Selectors target recent Firefox vertical-tabs UI;
+   Firefox renames internals between releases, so treat this as a starting
+   theme and check about:support / Browser Toolbox if something breaks. */
+
+:root {
+  --cdd-bg: #16181d;
+  --cdd-bg-2: #1e2128;
+  --cdd-fg: #e6e8ee;
+  --cdd-accent: #7aa2f7;
+  --cdd-border: #2a2e38;
+}
+
+#navigator-toolbox,
+#TabsToolbar,
+#nav-bar,
+#PersonalToolbar {
+  background: var(--cdd-bg) !important;
+  color: var(--cdd-fg) !important;
+  border-bottom: 1px solid var(--cdd-border) !important;
+}
+
+/* Compact toolbar */
+#nav-bar { padding-block: 2px !important; }
+#urlbar { background: var(--cdd-bg-2) !important; color: var(--cdd-fg) !important; }
+#urlbar[focused="true"] { outline: 1px solid var(--cdd-accent) !important; }
+
+/* Vertical tabs sidebar */
+#sidebar-box, #sidebar-main {
+  background: var(--cdd-bg) !important;
+  color: var(--cdd-fg) !important;
+}
+.tabbrowser-tab .tab-background { border-radius: 6px !important; }
+.tabbrowser-tab[selected="true"] .tab-background {
+  background: var(--cdd-bg-2) !important;
+  box-shadow: inset 2px 0 0 var(--cdd-accent) !important;
+}
+.tabbrowser-tab:hover .tab-background { background: var(--cdd-bg-2) !important; }
+
+/* Hide clutter for a clean Dost look */
+#firefox-view-button,
+#alltabs-button,
+.titlebar-spacer { display: none !important; }
