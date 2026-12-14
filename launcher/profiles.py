@@ -661,7 +661,7 @@ class ProfileStore:
             raise ValueError(
                 f"detach not supported for {profile.proxy_mode} proxy "
                 "(tor/forwarder must stay alive under launcher supervision)")
-        binary = engine_mod.find_camoufox(self.project_root)
+        binary = engine_mod.find_camoufox(self.project_root, home=self.home)
         if not binary and os.environ.get("DOST_AUTO_SETUP", "1") != "0":
             # First launch: COMPLETE setup (engine + uBlock policies
             # + Tor for tor/chained profiles), not engine only.

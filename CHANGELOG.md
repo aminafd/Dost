@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.3.5 - 2026-12-14
+
+Windows polish:
+- Engine discovery: find_camoufox() now searches <DOST_HOME>/engine
+  recursively on every startup/launch (previously only setup checked
+  there, so a setup-extracted engine could be missed by launch/doctor/
+  GUI), for camoucat-bin.exe / camoucat.exe / camoufox-bin.exe /
+  camoufox.exe / camoucat-bin / camoucat / camoufox-bin / camoufox,
+  newest install wins. Callers pass the store home explicitly.
+- Two executables from dost.spec: Dost.exe console=False (GUI, no
+  black cmd window; CLI args run silently) and DostCLI.exe
+  console=True (terminal). Release zip/publish include both; CI smoke
+  test uses DostCLI.exe. SmartScreen unsigned-exe note documented.
+- GUI first-run setup shows a ttk.Progressbar (determinate percent/MB
+  when the download total is known, indeterminate otherwise), wired
+  thread-safely (worker -> queue -> Tk polling) to a new
+  progress(downloaded, total) callback in setup downloads; log text
+  signature unchanged.
+- MIRROR_BASE stays aminafd/Dost mirror-latest until a dost-engine
+  repo exists (one-line switch documented in README).
+
+## v0.3.4 - 2026-12-14
+
+Slim engine mirror + resumable downloads:
+- New manual `mirror-engine.yml` workflow publishes to the
+  `mirror-latest` tag: Camoucat stripped of *.pdb/*.dbg/*.ilk,
+  crashreporter*, minidump-analyzer*, pingsender*, updater*,
+  maintenanceservice*, re-packed .tar.xz (xz -6); Tor Expert Bundles
+  verified against sha256sums-signed-build.txt. Hash-only .sha256
+  files. Normal releases are exe-only again (~16 MB).
+- setup.py: mirror-latest camoucat-<platform>.tar.xz first, then the
+  previous per-release mirror zip (compat), then upstream API, then
+  system Python. Tor from mirror-latest too. All downloads resumable
+  (.part + HTTP Range, 206 append / 200 restart / 416 fresh retry)
+  with throttled progress; checksum mismatch is a hard refusal and
+  the corrupt archive is deleted. MIRROR_BASE configurable via
+  DOST_MIRROR_BASE (future dost-engine repo needs no code change).
+- Stripped download size is unmeasured until the first mirror run;
+  no size claim made.
+
 ## v0.3.3 - 2026-12-14
 
 Engine/Tor mirroring on Dost's own GitHub releases:

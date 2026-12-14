@@ -11,7 +11,7 @@ policy, vertical tabs, and a lightweight stdlib-only Python launcher.
 No Playwright, no automation server: the launcher execs the browser binary
 directly with `--profile` and a `CAMOU_CONFIG` environment.
 
-> **Status: v0.3.3, unaudited.** This is a launcher and configuration layer,
+> **Status: v0.3.5, unaudited.** This is a launcher and configuration layer,
 > not a new browser engine and not a security product. Read
 > [Limitations](#limitations-read-this) before trusting it with anything
 > sensitive. For high-risk anonymity, use **Tor Browser** — it is safer
@@ -61,15 +61,38 @@ python3 -m launcher setup
 
 That downloads the Camoucat engine directly (no Python needed for
 Dost.exe; from source it pip-installs `camoucat[geoip]` into a venv).
-Engine and Tor archives come first from Dost's own GitHub release
-mirror (`releases/latest/download/camoucat-<platform>.zip`,
-`tor-<platform>.tar.gz`, each with a `.sha256` verified before
-extracting) -- unmodified upstream Camoucat (MPL-2.0) and Tor
-(BSD-3-Clause) archives that CI checksum-verified against upstream
-before attaching. This avoids the unauthenticated api.github.com
+The release download itself is just Dost.exe (~16 MB). On first run,
+setup downloads the engine from Dost's slim mirror (the
+`mirror-latest` release tag): Camoucat stripped of debug symbols
+(`*.pdb`/`*.dbg`) and Mozilla crash-reporter/updater bloat, re-packed
+as `camoucat-<platform>.tar.xz`, plus Tor bundles -- each with a
+`.sha256` verified before extracting, downloaded resumably
+(`.part` + HTTP Range) so a dropped slow connection resumes instead
+of restarting. The upstream engine zip is ~1.24 GB; the stripped
+`.tar.xz` should be far smaller, but the exact size is only known
+after the first mirror run -- we don't claim a number we haven't
+measured. This avoids the unauthenticated api.github.com
 60-requests/hour rate limit and upstream rename/move breakage;
-platforms without a mirrored asset fall back to the official
-upstream source automatically (`DOST_NO_MIRROR=1` forces upstream).
+platforms without a mirrored asset fall back to the previous
+per-release mirror zip, then the official upstream source
+(`DOST_NO_MIRROR=1` forces upstream, `DOST_MIRROR_BASE` points at a
+fork / future dost-engine repo). Camoucat is MPL-2.0, Tor BSD-3-Clause.
+(When a separate `aminafd/dost-engine` mirror repo exists, switching
+is one line: point `MIRROR_BASE` in `launcher/setup.py` -- or set
+`DOST_MIRROR_BASE` -- at its `releases/download/latest`; until then
+the default stays this repo's `mirror-latest` tag.)
+The Windows release ships two executables from the same entry point:
+`Dost.exe` is the double-click GUI (windowed build, no black
+command-prompt window behind the dashboard; first-run setup shows a
+download progress bar), and `DostCLI.exe` is the console build for
+terminal use (`DostCLI.exe doctor`, `DostCLI.exe profile list`).
+`Dost.exe` with CLI arguments runs the command silently -- use
+`DostCLI.exe` when you want to see output. Both are unsigned, so
+Windows SmartScreen shows a one-time "Windows protected your PC ->
+More info -> Run anyway" prompt until the binaries are code-signed.
+Setup extracts the engine to `%USERPROFILE%\.dost\engine`
+(`<DOST_HOME>/engine`), which Dost searches recursively on every
+startup, so later launches start immediately with no re-download.
 copies `distribution/policies.json` next to the engine binary (Firefox
 enterprise-policy location; force-installs uBlock Origin, disables
 telemetry/updates — verify at `about:policies`), and downloads a pinned

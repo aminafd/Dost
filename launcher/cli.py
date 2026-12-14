@@ -235,7 +235,7 @@ def cmd_tor(args) -> int:
 
 def cmd_doctor(args) -> int:
     store = _store(args)
-    binary = engine_mod.find_camoufox(store.project_root)
+    binary = engine_mod.find_camoufox(store.project_root, home=store.home)
     tor = TorManager(store.home, project_root=store.project_root)
     checks = {
         "version": __version__,

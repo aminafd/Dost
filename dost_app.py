@@ -1,7 +1,11 @@
-"""Dost executable entry point.
+"""Dost executable entry point (shared by Dost.exe and DostCLI.exe).
 
-No arguments (double-clicked .exe) -> GUI.
-With arguments -> CLI, e.g. `Dost.exe profile list`, `Dost.exe doctor`.
+No arguments (double-clicked Dost.exe) -> GUI dashboard; Dost.exe is
+built windowed (console=False) so no black cmd window opens behind it.
+With arguments -> CLI, e.g. `DostCLI.exe profile list`,
+`DostCLI.exe doctor`. Dost.exe with args runs the same command but
+silently (windowed build has no console to print to) -- use
+DostCLI.exe (console=True) for terminal work.
 """
 import sys
 

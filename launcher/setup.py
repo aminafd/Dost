@@ -4,13 +4,17 @@ policies next to it, and download a checksum-verified Tor Expert Bundle.
 Honesty notes:
 * The Camoucat browser and Tor are downloaded at setup time; they are
   not bundled in this repo or the release exe (size + licensing +
-  update cadence). First choice is Dost's own GitHub release mirror
-  (unmodified upstream archives + .sha256, attached by CI after
-  verifying upstream checksums) via releases/latest/download -- no
-  api.github.com call, so no 60/hr unauthenticated rate limit and no
-  breakage if upstream renames/moves. Fallback is the official
-  upstream distribution point. DOST_NO_MIRROR=1 skips the mirror;
-  DOST_MIRROR_BASE overrides its base URL (forks).
+  update cadence). First choice is Dost's slim engine mirror: the
+  `mirror-latest` GitHub release tag carries Camoucat stripped of
+  debug symbols / crash-reporter / updater bloat and re-packed as
+  .tar.xz (plus Tor bundles), each with a .sha256 verified before
+  extracting, downloaded resumably (.part + HTTP Range) for slow
+  connections. No api.github.com call, so no 60/hr unauthenticated
+  rate limit and no breakage if upstream renames/moves. Fallbacks:
+  the previous per-release mirror zip, then the official upstream
+  distribution point. DOST_NO_MIRROR=1 skips mirrors;
+  DOST_MIRROR_BASE overrides the mirror base URL (e.g. a future
+  separate dost-engine repo).
 * Tor: version is PINNED below. The archive's SHA256 is checked against
   Tor Project's sha256sums-signed-build.txt fetched over HTTPS from
   dist.torproject.org. We do not GPG-verify that sums file (no gpg
@@ -79,19 +83,114 @@ def verify_sha256(path: Path, expected: str) -> None:
             f"expected {expected}; refusing to extract")
 
 
-def _download(url: str, dest: Path, opener=None) -> None:
-    open_url = opener or (lambda u: urllib.request.urlopen(u, timeout=120))
-    with open_url(url) as response, open(dest, "wb") as fh:
-        shutil.copyfileobj(response, fh, length=1 << 20)
+def _open_with_headers(url: str, headers: dict, opener=None):
+    """Open url with extra headers. Test openers may accept
+    (url, headers) or just (url); real requests go through urllib."""
+    if opener is not None:
+        import inspect
+        try:
+            params = inspect.signature(opener).parameters
+            takes_headers = len(params) >= 2 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL
+                for p in params.values())
+        except (TypeError, ValueError):
+            takes_headers = False
+        return opener(url, headers) if takes_headers else opener(url)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Dost-Setup", **headers})
+    return urllib.request.urlopen(request, timeout=120)
 
 
-# --- Dost release mirror -------------------------------------------------
-# CI attaches unmodified upstream archives to each Dost release:
-#   camoucat-<tag>.zip + camoucat-<tag>.zip.sha256
-#   tor-<tag>.tar.gz   + tor-<tag>.tar.gz.sha256
+def download_with_resume(url: str, dest: Path, log=print, opener=None,
+                         progress=None) -> Path:
+    """Download url to dest via a .part file with HTTP Range resume.
+
+    If a .part from an interrupted download exists, request
+    Range: bytes=<have>-; a 206 response appends, a 200 (server
+    ignored Range) restarts from zero, a 416 (part already complete
+    or stale) discards the part and retries fresh once. Progress is
+    logged at most every 5%. On success the .part is renamed to dest;
+    on failure the .part stays for the next attempt to resume.
+    progress(downloaded, total) is called as bytes arrive (total 0 =
+    unknown length; throttled to 1% steps / 1 MB) for GUI progress
+    bars; log keeps its old text signature."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = Path(str(dest) + ".part")
+    for attempt in (0, 1):
+        existing = part.stat().st_size if part.exists() else 0
+        headers = {"Range": f"bytes={existing}-"} if existing else {}
+        try:
+            response = _open_with_headers(url, headers, opener)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and existing and attempt == 0:
+                part.unlink(missing_ok=True)
+                continue
+            raise
+        with response:
+            status = getattr(response, "status", None) or 200
+            resp_headers = getattr(response, "headers", None) or {}
+            try:
+                length = int(resp_headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                length = 0
+            if status == 206 and existing:
+                mode, downloaded = "ab", existing
+                total = existing + length
+                log(f"resuming {dest.name} at {existing // (1024 * 1024)} MB")
+            else:
+                mode, downloaded, total = "wb", 0, length
+            last_pct = -5
+            last_progress = -1
+            if progress:
+                progress(downloaded, total)
+            with open(part, mode) as fh:
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress and (total <= 0
+                                     or downloaded * 100 // total
+                                     != last_progress):
+                        last_progress = (downloaded * 100 // total
+                                         if total > 0 else -1)
+                        progress(downloaded, total)
+                    if total > 0:
+                        pct = downloaded * 100 // total
+                        if pct >= last_pct + 5:
+                            last_pct = pct
+                            log(f"downloading {dest.name}: {pct}% "
+                                f"({downloaded // (1024 * 1024)}/"
+                                f"{total // (1024 * 1024)} MB)")
+            if progress:
+                progress(downloaded, total or downloaded)
+        break
+    part.replace(dest)
+    return dest
+
+
+def _download(url: str, dest: Path, opener=None, progress=None) -> None:
+    download_with_resume(url, Path(dest), log=lambda *a: None,
+                         opener=opener, progress=progress)
+
+
+# --- Dost slim engine mirror ---------------------------------------------
+# The mirror-engine workflow (manual dispatch, only when the engine/Tor
+# version changes) publishes to the `mirror-latest` tag:
+#   camoucat-<tag>.tar.xz + .sha256  (upstream zip stripped of
+#     *.pdb/*.dbg/*.ilk, crashreporter*, minidump-analyzer*,
+#     pingsender*, updater*, maintenanceservice*, re-packed xz -6)
+#   tor-<tag>.tar.gz + .sha256       (verified Expert Bundle)
 # (win64 + linux64 engine; win64 + linux64 + linux-arm64 Tor -- other
 # platforms 404 on the mirror and fall back upstream automatically.)
-MIRROR_BASE = "https://github.com/aminafd/Dost/releases/latest/download"
+# Normal Dost releases carry only Dost.exe/Dost-windows.zip (~16 MB);
+# first-run setup pulls the engine from here, resumably. A future
+# separate dost-engine repo only needs DOST_MIRROR_BASE pointed at it.
+MIRROR_BASE = "https://github.com/aminafd/Dost/releases/download/mirror-latest"
+# Pre-v0.3.4 per-release mirror (unmodified upstream zip), compat fallback.
+LEGACY_MIRROR_BASE = "https://github.com/aminafd/Dost/releases/latest/download"
 
 
 class MirrorChecksumError(RuntimeError):
@@ -101,6 +200,15 @@ class MirrorChecksumError(RuntimeError):
 
 def mirror_base() -> str:
     return os.environ.get("DOST_MIRROR_BASE", MIRROR_BASE).rstrip("/")
+
+
+def mirror_bases() -> list[str]:
+    """Mirror bases to try, in order. An explicit DOST_MIRROR_BASE
+    (fork / future dost-engine repo) replaces both defaults."""
+    override = os.environ.get("DOST_MIRROR_BASE")
+    if override:
+        return [override.rstrip("/")]
+    return [MIRROR_BASE, LEGACY_MIRROR_BASE]
 
 
 def mirror_platform(system: str | None = None,
@@ -127,31 +235,39 @@ def parse_sha256_file(text: str) -> str:
     return match.group(0).lower()
 
 
-def _mirror_fetch(filename: str, dest: Path, log=print, opener=None) -> Path:
+def verify_sha256_file(path: Path, sha_url: str, opener=None) -> None:
+    """Fetch a .sha256 file from sha_url and verify path against it."""
+    with _open_with_headers(sha_url, {}, opener) as resp:
+        expected = parse_sha256_file(resp.read().decode(errors="replace"))
+    verify_sha256(path, expected)
+
+
+def _mirror_fetch(filename: str, dest: Path, log=print, opener=None,
+                  base: str | None = None, progress=None) -> Path:
     """Download <mirror>/<filename> after fetching its .sha256 first
-    (so a 404 platform fails fast, before a 1.25 GB download), then
-    verify. Raises MirrorChecksumError on mismatch; any other error
-    means 'mirror unavailable' and the caller falls back upstream."""
+    (so a 404 platform fails fast, before a large download), resumably
+    via .part + Range, then verify. Raises MirrorChecksumError on
+    mismatch (corrupt archive deleted); any other error means
+    'mirror unavailable' and the caller falls back."""
     if os.environ.get("DOST_NO_MIRROR") == "1":
         raise RuntimeError("mirror disabled via DOST_NO_MIRROR=1")
-    base = mirror_base()
-    open_url = opener or (lambda u: urllib.request.urlopen(
-        urllib.request.Request(u, headers={"User-Agent": "Dost"}),
-        timeout=120))
-    with open_url(f"{base}/{filename}.sha256") as resp:
+    base = (base or mirror_base()).rstrip("/")
+    with _open_with_headers(f"{base}/{filename}.sha256", {}, opener) as resp:
         expected = parse_sha256_file(resp.read().decode(errors="replace"))
-    log(f"downloading {filename} from Dost release mirror ...")
-    _download(f"{base}/{filename}", dest, opener)
+    log(f"downloading {filename} from Dost engine mirror ...")
+    download_with_resume(f"{base}/{filename}", dest, log=log,
+                         opener=opener, progress=progress)
     try:
         verify_sha256(dest, expected)
     except RuntimeError as exc:
         dest.unlink(missing_ok=True)
+        Path(str(dest) + ".part").unlink(missing_ok=True)
         raise MirrorChecksumError(str(exc)) from exc
     log("mirror SHA256 verified")
     return dest
 
 
-def download_tor(home: Path, log=print, opener=None) -> Path:
+def download_tor(home: Path, log=print, opener=None, progress=None) -> Path:
     """Download + verify + extract Tor into <home>/tor-bundle. Returns
     the tor binary path. Idempotent: returns existing binary if present."""
     home = Path(home)
@@ -162,16 +278,24 @@ def download_tor(home: Path, log=print, opener=None) -> Path:
     filename = tor_bundle_name()
     bundle_dir.mkdir(parents=True, exist_ok=True)
     archive = bundle_dir / filename
-    try:
-        mirror_name = f"tor-{mirror_platform()}.tar.gz"
-        _mirror_fetch(mirror_name, archive, log=log, opener=opener)
-    except MirrorChecksumError:
-        raise
-    except Exception as exc:
-        log(f"Dost mirror unavailable for Tor ({exc}); "
+    mirror_error = None
+    for base in mirror_bases():
+        try:
+            mirror_name = f"tor-{mirror_platform()}.tar.gz"
+            _mirror_fetch(mirror_name, archive, log=log, opener=opener,
+                          base=base, progress=progress)
+            mirror_error = None
+            break
+        except MirrorChecksumError:
+            raise
+        except Exception as exc:  # mirror unavailable: try next/upstream
+            mirror_error = exc
+    if mirror_error is not None:
+        log(f"Dost mirror unavailable for Tor ({mirror_error}); "
             "falling back to dist.torproject.org")
         log(f"downloading Tor Expert Bundle {TOR_VERSION} ({filename}) ...")
-        _download(f"{TOR_BASE}/{filename}", archive, opener)
+        _download(f"{TOR_BASE}/{filename}", archive, opener,
+                  progress=progress)
         log("fetching Tor Project sha256sums and verifying ...")
         sums_path = bundle_dir / "sha256sums-signed-build.txt"
         _download(f"{TOR_BASE}/sha256sums-signed-build.txt", sums_path, opener)
@@ -242,15 +366,16 @@ def select_camoucat_asset(release: dict, system=None, machine=None) -> dict:
                        f"{release.get('tag_name', '?')}")
 
 
-def _extract_engine_zip(archive: Path, engine_dir: Path, log=print) -> Path:
-    log("extracting engine ...")
-    with zipfile.ZipFile(archive) as zf:
-        dest = engine_dir.resolve()
-        for member in zf.infolist():
-            target = (dest / member.filename).resolve()
-            if dest != target and dest not in target.parents:
-                raise RuntimeError(f"unsafe path in archive: {member.filename!r}")
-        zf.extractall(engine_dir)
+def safe_extract_tar_xz(archive: Path, target_dir: Path) -> None:
+    """Extract a .tar.xz with path-traversal/link validation (data
+    filter where available, manual validation on old Pythons)."""
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:xz") as tar:
+        _safe_extract(tar, target_dir)
+
+
+def _finish_engine_extract(archive: Path, engine_dir: Path, log) -> Path:
     archive.unlink(missing_ok=True)
     binary = engine_mod._search(engine_dir)
     if not binary:
@@ -261,27 +386,53 @@ def _extract_engine_zip(archive: Path, engine_dir: Path, log=print) -> Path:
     return binary
 
 
-def download_engine(home: Path, log=print, opener=None) -> Path:
+def _extract_engine_zip(archive: Path, engine_dir: Path, log=print) -> Path:
+    log("extracting engine ...")
+    with zipfile.ZipFile(archive) as zf:
+        dest = engine_dir.resolve()
+        for member in zf.infolist():
+            target = (dest / member.filename).resolve()
+            if dest != target and dest not in target.parents:
+                raise RuntimeError(f"unsafe path in archive: {member.filename!r}")
+        zf.extractall(engine_dir)
+    return _finish_engine_extract(archive, engine_dir, log)
+
+
+def _extract_engine_tar_xz(archive: Path, engine_dir: Path, log=print) -> Path:
+    log("extracting engine ...")
+    safe_extract_tar_xz(archive, engine_dir)
+    return _finish_engine_extract(archive, engine_dir, log)
+
+
+def download_engine(home: Path, log=print, opener=None,
+                    progress=None) -> Path:
     """Download the Camoucat release archive directly (no Python/pip
     needed -- the frozen Dost.exe path). Extracts to <home>/engine.
-    Order: Dost release mirror (no API, checksum-verified) -> upstream
-    GitHub API latest release."""
+    Order: slim mirror-latest .tar.xz (stripped, resumable,
+    checksum-verified) -> previous per-release mirror .zip (compat)
+    -> upstream GitHub API latest release."""
     home = Path(home)
     engine_dir = home / "engine"
     existing = engine_mod._search(engine_dir)
     if existing:
         return existing
     engine_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        mirror_name = f"camoucat-{mirror_platform()}.zip"
-        archive = _mirror_fetch(mirror_name, engine_dir / mirror_name,
-                                log=log, opener=opener)
-        return _extract_engine_zip(archive, engine_dir, log=log)
-    except MirrorChecksumError:
-        raise
-    except Exception as exc:
-        log(f"Dost mirror unavailable for engine ({exc}); "
-            "falling back to upstream Camoucat release")
+    tag = mirror_platform()
+    attempts = [(mirror_bases()[0], f"camoucat-{tag}.tar.xz",
+                 _extract_engine_tar_xz)]
+    for base in mirror_bases():
+        attempts.append((base, f"camoucat-{tag}.zip", _extract_engine_zip))
+    for base, mirror_name, extract in attempts:
+        try:
+            archive = _mirror_fetch(mirror_name, engine_dir / mirror_name,
+                                    log=log, opener=opener, base=base,
+                                    progress=progress)
+            return extract(archive, engine_dir, log=log)
+        except MirrorChecksumError:
+            raise
+        except Exception as exc:
+            log(f"Dost mirror unavailable for {mirror_name} ({exc})")
+    log("falling back to upstream Camoucat release")
     open_url = opener or (lambda u: urllib.request.urlopen(
         urllib.request.Request(u, headers={"User-Agent": "Dost",
                                            "Accept": "application/vnd.github+json"}),
@@ -292,7 +443,8 @@ def download_engine(home: Path, log=print, opener=None) -> Path:
     asset = select_camoucat_asset(release)
     archive = engine_dir / asset["name"]
     log(f"downloading {asset['name']} (large, ~1.25 GB with fonts) ...")
-    _download(asset["browser_download_url"], archive, opener)
+    _download(asset["browser_download_url"], archive, opener,
+              progress=progress)
     digest = asset.get("digest") or ""
     if digest.startswith("sha256:"):
         log("verifying SHA256 from GitHub release metadata ...")
@@ -351,7 +503,7 @@ def find_system_python(which=None) -> str | None:
 def ensure_engine(project_root: Path | None = None, log=print,
                   runner=None, frozen: bool | None = None,
                   which=None, home: Path | None = None, opener=None,
-                  downloader=None) -> Path:
+                  downloader=None, progress=None) -> Path:
     """Return the Camoucat binary, fetching it first if missing.
 
     Frozen (PyInstaller Dost.exe): NO Python requirement -- download
@@ -361,19 +513,21 @@ def ensure_engine(project_root: Path | None = None, log=print,
     into a data-home venv when the system Python is PEP 668
     externally-managed, then `camoucat fetch` (fallback camoufox).
     """
-    binary = engine_mod.find_camoufox(project_root)
-    if binary:
-        return binary
-    home = Path(home) if home else Path.home() / ".dost"
-    # Direct-downloaded engine from a previous setup.
-    binary = engine_mod._search(home / "engine")
+    home = Path(home) if home else engine_mod.dost_home()
+    # Includes <home>/engine (setup-extracted) searched recursively.
+    binary = engine_mod.find_camoufox(project_root, home=home)
     if binary:
         return binary
     frozen = is_frozen() if frozen is None else frozen
     run = runner or (lambda cmd: subprocess.run(cmd).returncode)
     if frozen:
         try:
-            return (downloader or download_engine)(home, log=log, opener=opener)
+            fetch = downloader or download_engine
+            import inspect
+            if "progress" in inspect.signature(fetch).parameters:
+                return fetch(home, log=log, opener=opener,
+                             progress=progress)
+            return fetch(home, log=log, opener=opener)
         except Exception as exc:
             log(f"direct engine download failed ({exc}); trying system Python")
         python = find_system_python(which)
@@ -398,7 +552,7 @@ def ensure_engine(project_root: Path | None = None, log=print,
     if run([python, "-m", "camoucat", "fetch"]) != 0:
         if run([python, "-m", "camoufox", "fetch"]) != 0:
             raise RuntimeError("camoucat fetch failed; see output above")
-    binary = engine_mod.find_camoufox(project_root) or engine_mod._search(home / "engine")
+    binary = engine_mod.find_camoufox(project_root, home=home)
     if not binary:
         raise RuntimeError("Camoucat fetched but binary still not found; "
                            "set CAMOUCAT_PATH manually")
@@ -439,11 +593,14 @@ def install_policies(project_root: Path, binary: Path | None = None,
 
 
 def run_setup(home: Path, project_root: Path, with_tor: bool = True,
-              log=print) -> dict:
+              log=print, progress=None) -> dict:
+    """progress(downloaded, total) forwarded to engine/Tor downloads
+    for GUI progress bars (total 0 = unknown)."""
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
     log("Downloading engine ...")
-    binary = ensure_engine(project_root, log=log, home=home)
+    binary = ensure_engine(project_root, log=log, home=home,
+                           progress=progress)
     log("Installing policies (uBlock Origin) ...")
     policies = install_policies(project_root, binary, log=log)
     tor = None
@@ -451,6 +608,7 @@ def run_setup(home: Path, project_root: Path, with_tor: bool = True,
         from .tor_manager import find_tor
         existing = find_tor(project_root, home)
         log("Installing Tor ...")
-        tor = Path(existing) if existing else download_tor(home, log=log)
+        tor = Path(existing) if existing else download_tor(
+            home, log=log, progress=progress)
     return {"engine": str(binary), "policies": str(policies) if policies else None,
             "tor": str(tor) if tor else None}

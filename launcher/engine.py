@@ -15,8 +15,9 @@ import os
 import platform
 from pathlib import Path
 
-_NAMES = ("camoucat-bin", "camoucat", "camoucat.exe",
-          "camoufox-bin", "camoufox", "camoufox.exe")
+_NAMES = ("camoucat-bin.exe", "camoucat.exe",
+          "camoufox-bin.exe", "camoufox.exe",
+          "camoucat-bin", "camoucat", "camoufox-bin", "camoufox")
 INSTALL_HINT = (
     "Camoufox browser binary not found. Install it with:\n"
     '  pip install -U "camoucat[geoip]"\n'
@@ -36,9 +37,17 @@ def _search(root: Path) -> Path | None:
         if direct.is_file():
             return direct
     hits = [h for name in _NAMES for h in root.rglob(name) if h.is_file()]
-    if hits:  # newest install wins (multiple browser versions cached)
-        return max(hits, key=lambda h: h.stat().st_mtime)
+    if hits:  # newest install wins; name preference breaks ties
+        return max(hits, key=lambda h: (h.stat().st_mtime,
+                                        -_NAMES.index(h.name)))
     return None
+
+
+def dost_home() -> Path:
+    """Data home: $DOST_HOME or ~/.dost (mirrors profiles.data_home;
+    duplicated here to avoid a circular import)."""
+    override = os.environ.get("DOST_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".dost"
 
 
 def cache_dirs() -> list[Path]:
@@ -57,13 +66,20 @@ def cache_dirs() -> list[Path]:
     return [base / "camoucat", base / "camoufox"]
 
 
-def find_camoufox(project_root: Path | None = None) -> Path | None:
+def find_camoufox(project_root: Path | None = None,
+                  home: Path | None = None) -> Path | None:
     for var in ("CAMOUCAT_PATH", "CAMOUFOX_PATH", "CAMOUFOX_EXECUTABLE_PATH"):
         value = os.environ.get(var)
         if value:
             hit = _search(Path(value).expanduser())
             if hit:
                 return hit
+    # Engine extracted by first-run setup. Searched recursively on
+    # every call so Dost.exe always finds it on future runs, whatever
+    # nesting the archive used.
+    hit = _search((Path(home) if home else dost_home()) / "engine")
+    if hit:
+        return hit
     if project_root:
         hit = (_search(Path(project_root) / "engine" / "camoucat")
                or _search(Path(project_root) / "engine" / "camoufox"))

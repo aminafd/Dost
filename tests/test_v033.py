@@ -64,7 +64,13 @@ class MirrorPlatformTests(unittest.TestCase):
 
 class EngineMirrorTests(unittest.TestCase):
     def test_mirror_first_no_api_call(self):
-        payload = _zip_bytes()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+            data = b"fake-binary"
+            info = tarfile.TarInfo("camoucat/camoucat-bin")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        payload = buf.getvalue()
         digest = hashlib.sha256(payload).hexdigest()
         seen = []
 
@@ -72,7 +78,7 @@ class EngineMirrorTests(unittest.TestCase):
             seen.append(url)
             if url.endswith(".sha256"):
                 return io.BytesIO(f"{digest}  x.zip\n".encode())
-            if "aminafd/Dost/releases/latest/download/camoucat-" in url:
+            if "aminafd/Dost/releases/download/mirror-latest/camoucat-" in url:
                 return io.BytesIO(payload)
             raise AssertionError(f"unexpected URL {url}")
 
@@ -120,7 +126,7 @@ class EngineMirrorTests(unittest.TestCase):
             # No upstream API call after a checksum mismatch.
             self.assertFalse(any("api.github.com" in u for u in seen))
             # Corrupt archive removed, nothing extracted.
-            self.assertFalse(list((Path(tmp) / "engine").glob("*.zip")))
+            self.assertFalse(list((Path(tmp) / "engine").glob("camoucat-*")))
 
 
 class TorMirrorTests(unittest.TestCase):
@@ -133,7 +139,7 @@ class TorMirrorTests(unittest.TestCase):
             seen.append(url)
             if url.endswith(".sha256"):
                 return io.BytesIO(f"{digest}  tor.tar.gz\n".encode())
-            if "aminafd/Dost/releases/latest/download/tor-" in url:
+            if "aminafd/Dost/releases/download/mirror-latest/tor-" in url:
                 return io.BytesIO(payload)
             raise AssertionError(f"unexpected URL {url}")
 

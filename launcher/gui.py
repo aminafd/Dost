@@ -12,6 +12,7 @@ supervised browser runs, preserving the cleanup guarantees.
 """
 from __future__ import annotations
 
+import queue
 import threading
 
 from . import engine as engine_mod
@@ -97,6 +98,24 @@ def launch_status(name: str, proxy_mode: str) -> str:
     return f"Verifying exit IP for {name}…"
 
 
+def progress_fraction(downloaded: int, total: int) -> float | None:
+    """0..1 for a determinate bar, None when total is unknown
+    (indeterminate) or nothing downloaded yet."""
+    if not total or total <= 0:
+        return None
+    return max(0.0, min(1.0, downloaded / total))
+
+
+def format_progress(downloaded: int, total: int) -> str:
+    """Status-line text for setup downloads: '42% (84/200 MB)' or
+    '84 MB downloaded…' when the total is unknown."""
+    mb = 1024 * 1024
+    if total and total > 0:
+        return (f"{downloaded * 100 // total}% "
+                f"({downloaded // mb}/{total // mb} MB)")
+    return f"{downloaded // mb} MB downloaded…"
+
+
 def status_dot(running_info: dict | None) -> str:
     if not running_info:
         return "○"
@@ -136,6 +155,9 @@ def apply_dark_theme(root, ttk) -> None:
     style.configure("TCheckbutton", background=c["bg"], foreground=c["fg"])
     style.map("TCheckbutton", background=[("active", c["bg"])])
     style.configure("TFrame", background=c["bg"])
+    style.configure("Horizontal.TProgressbar", troughcolor=c["panel"],
+                    background=c["accent"], bordercolor=c["border"],
+                    lightcolor=c["accent"], darkcolor=c["accent"])
 
 
 def run_gui(store: ProfileStore) -> int:
@@ -172,6 +194,9 @@ def run_gui(store: ProfileStore) -> int:
     tree.pack(fill="both", expand=True, padx=12, pady=8)
     ttk.Label(root, textvariable=status, style="Muted.TLabel").pack(
         fill="x", padx=12)
+    # First-run setup download bar; hidden until setup runs.
+    progress_bar = ttk.Progressbar(root, mode="indeterminate",
+                                   maximum=100)
 
     def refresh() -> None:
         try:
@@ -536,12 +561,65 @@ def run_gui(store: ProfileStore) -> int:
     def run_setup_gui() -> None:
         from .setup import run_setup
         status.set("Setup starting (engine download is large)…")
+        # Worker thread -> queue -> Tk-thread polling (Tk is not
+        # thread-safe; never touch widgets from the worker).
+        events: queue.Queue = queue.Queue()
+        progress_bar.pack(fill="x", padx=12, pady=(2, 6))
+        progress_bar.configure(mode="indeterminate")
+        progress_bar.start(12)
+
         def work():
-            def log(msg):
-                root.after(0, lambda m=str(msg): status.set(m))
-            return setup_summary(run_setup(store.home, store.project_root,
-                                           log=log))
-        run_bg(work, "Setup complete")
+            try:
+                result = run_setup(
+                    store.home, store.project_root,
+                    log=lambda msg: events.put(("log", str(msg))),
+                    progress=lambda done, total: events.put(
+                        ("progress", done, total)))
+            except Exception as exc:
+                events.put(("error", str(exc)))
+                return
+            events.put(("done", setup_summary(result)))
+
+        def poll():
+            finished = False
+            try:
+                while True:
+                    event = events.get_nowait()
+                    if event[0] == "log":
+                        status.set(event[1])
+                    elif event[0] == "progress":
+                        _, done, total = event
+                        fraction = progress_fraction(done, total)
+                        if fraction is None:
+                            if str(progress_bar.cget("mode")) != "indeterminate":
+                                progress_bar.configure(mode="indeterminate")
+                                progress_bar.start(12)
+                        else:
+                            progress_bar.stop()
+                            progress_bar.configure(mode="determinate",
+                                                   value=fraction * 100)
+                        status.set(f"Downloading… "
+                                   f"{format_progress(done, total)}")
+                    elif event[0] == "done":
+                        progress_bar.stop()
+                        progress_bar.pack_forget()
+                        status.set("Setup complete.")
+                        messagebox.showinfo("Setup complete", event[1])
+                        refresh()
+                        finished = True
+                    elif event[0] == "error":
+                        progress_bar.stop()
+                        progress_bar.pack_forget()
+                        status.set("Setup failed.")
+                        messagebox.showerror("Setup failed", event[1])
+                        finished = True
+            except queue.Empty:
+                pass
+            if not finished:
+                root.after(100, poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        root.after(100, poll)
 
     def on_close() -> None:
         alive = [t for t in launch_threads if t.is_alive()]
@@ -579,7 +657,7 @@ def run_gui(store: ProfileStore) -> int:
 
     refresh()
     root.after(3000, refresh_loop)
-    if not engine_mod.find_camoufox(store.project_root):
+    if not engine_mod.find_camoufox(store.project_root, home=store.home):
         if messagebox.askyesno(
                 "Dost setup",
                 "Camoucat engine not found. Download it now "
