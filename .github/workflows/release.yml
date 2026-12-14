@@ -1,0 +1,82 @@
+name: Build Dost.exe and publish release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "launcher/**"
+      - "dost_app.py"
+      - "dost.spec"
+      - "profile_template/**"
+      - "distribution/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: pip install pyinstaller cryptography
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Dost.exe
+        run: pyinstaller dost.spec --noconfirm
+
+      - name: Smoke test exe
+        shell: pwsh
+        run: |
+          $env:DOST_HOME = "$env:RUNNER_TEMP\dost-home"
+          .\dist\Dost.exe init
+          .\dist\Dost.exe profile create smoke --proxy tor
+          .\dist\Dost.exe profile list
+          .\dist\Dost.exe doctor
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          Copy-Item README.md, LICENSE dist\
+          Compress-Archive -Path dist\Dost.exe, dist\README.md, dist\LICENSE `
+            -DestinationPath Dost-windows.zip
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: Dost v0.1.0
+          body: |
+            **Dost** — a privacy browser that's on your side.
+            Daily-driver launcher on the Camoufox engine: isolated profiles,
+            deterministic fingerprints, per-profile Tor/proxy routing,
+            uBlock Origin via policy, vertical tabs.
+
+            ## Quick test (Windows)
+            1. Download `Dost-windows.zip`, unzip, double-click `Dost.exe`
+               (GUI) or run `Dost.exe doctor` in a terminal.
+            2. Install the browser engine once:
+               `pip install -U "camoufox[geoip]"` then
+               `python -m camoufox fetch`
+               (or set `CAMOUFOX_PATH` to a Camoufox binary).
+            3. Create a profile and launch:
+               `Dost.exe profile create work --proxy tor`
+               `Dost.exe profile launch work`
+               Tor mode also needs a `tor` binary on PATH.
+
+            The exe is unsigned, so Windows SmartScreen may warn on first
+            run ("More info" -> "Run anyway"). v0.1.0 is unaudited; read
+            the Limitations section in the README before trusting it with
+            anything sensitive. For high-risk anonymity use Tor Browser.
+          files: |
+            Dost-windows.zip
+            dist/Dost.exe
